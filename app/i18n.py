@@ -123,7 +123,7 @@ T: dict[str, dict[str, str]] = {
         "en": "Done. Your delivery is scheduled for {day}, {slot}. Please keep your phone on. Thank you!",
         "hinglish": "Ho gaya. Aapki delivery {day}, {slot} ke liye schedule ho gayi hai. Kripya phone on rakhein. Dhanyavaad!",
         "hi": "हो गया। आपकी डिलीवरी {day}, {slot} के लिए निर्धारित हो गई है। कृपया फ़ोन चालू रखें। धन्यवाद!",
-        "ta": "முடிந்தது. உங்கள் டெலிவரி {day}, {slot} க்கு திட்டமிடப்பட்டுள்ளது. தயவுசெய்து போனை ஆன் வைத்திருங்கள். நன்றி!",
+        "ta": "முடிந்தது. உங்கள் டெலிவரி {day}, {slot} நேரத்தில் திட்டமிடப்பட்டுள்ளது. தயவுசெய்து போனை ஆன் வைத்திருங்கள். நன்றி!",
     },
     # ------------------------------------------------------------------ address
     "ask_address_all": {
