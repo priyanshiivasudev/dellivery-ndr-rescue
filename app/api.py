@@ -1,4 +1,5 @@
 """HTTP surface: eval hooks, customer chat, TMS webhook, ops console API, static pages."""
+
 from __future__ import annotations
 
 import hmac
@@ -12,15 +13,18 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
+from urllib.parse import parse_qsl
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
 from . import trace
 from .casework import case_summary
+from .channels import parse_webhook, valid_signature
 from .config import Settings, get_settings, validate_settings
-from .db import Busy, Store
+from .db import Busy, Store, customer_hash
 from .engine import Agent, NotFound
 from .identity import identity
 from .ingest import EventProcessor
@@ -30,6 +34,7 @@ from .pii import install_log_masking
 from .safety import arm, automation_allowed, automation_state, disarm
 from .tms import TMSClient, TMSError, TMSUnavailable
 from .tools import ToolBox, ToolRejected, ToolUnavailable
+from .voice import valid_signature as voice_signature
 
 log = logging.getLogger("api")
 STATIC = Path(__file__).parent / "static"
@@ -90,8 +95,7 @@ class SlidingLimiter:
             return True
 
 
-def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TMSClient] | None = None,
-               llm: LLMNLU | None = None, background: bool | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TMSClient] | None = None, llm: LLMNLU | None = None, background: bool | None = None) -> FastAPI:
     s = settings or get_settings()
     for w in validate_settings(s):  # raises ConfigError (startup fails) for unsafe production config
         log.warning("config: %s", w)
@@ -144,8 +148,9 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
         resp.headers["X-Content-Type-Options"] = "nosniff"
         resp.headers["Referrer-Policy"] = "no-referrer"
         resp.headers["X-Frame-Options"] = "DENY"
-        resp.headers["Content-Security-Policy"] = ("default-src 'self'; script-src 'self' 'unsafe-inline'; "
-                                                   "style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'")
+        resp.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'"
+        )
         if request.url.path.startswith(("/api/", "/chat/")):
             resp.headers["Cache-Control"] = "no-store"
         return resp
@@ -158,8 +163,7 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
         return request.client.host if request.client else "unknown"
 
     def limit_public(request: Request, cid: str | None = None) -> None:
-        if not limiter.allow(f"ip:{client_ip(request)}", s.public_rate_per_min) or \
-                (cid is not None and not limiter.allow(f"cid:{cid}", s.conv_rate_per_min)):
+        if not limiter.allow(f"ip:{client_ip(request)}", s.public_rate_per_min) or (cid is not None and not limiter.allow(f"cid:{cid}", s.conv_rate_per_min)):
             raise HTTPException(429, "too many requests", headers={"Retry-After": "30"})
 
     def valid_cid(cid: str) -> None:
@@ -168,8 +172,7 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
 
     # ------------------------------------------------------------------ auth
     def ops(min_role: str):
-        def dep(authorization: str | None = Header(default=None), x_ops_token: str | None = Header(default=None),
-                x_ops_user: str | None = Header(default=None)) -> dict:
+        def dep(authorization: str | None = Header(default=None), x_ops_token: str | None = Header(default=None), x_ops_user: str | None = Header(default=None)) -> dict:
             if not s.ops_tokens and not s.ops_brand_tokens:  # dev mode (no tokens configured): open, as admin
                 return {"role": "admin", "user": x_ops_user or "dev", "brands": None}
             token = x_ops_token or (authorization or "").removeprefix("Bearer ").strip()
@@ -181,6 +184,7 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
                 raise HTTPException(403, f"role '{role}' may not do this")
             brands = None if token in s.ops_tokens else scoped["brands"]
             return {"role": role, "user": x_ops_user or role, "brands": brands}
+
         return dep
 
     def scoped_conv(cid: str, u: dict) -> dict:
@@ -209,6 +213,7 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
 
     # ------------------------------------------------------------------ eval hooks (flag-gated, exact schemas)
     if s.eval_enabled:
+
         @app.post("/api/eval/conversations")
         def eval_start(body: EvalStart, request: Request):
             limit_public(request)
@@ -249,8 +254,7 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
         conv = store.get(cid)
         if not conv:
             raise HTTPException(404, "not found")
-        return {"state": conv["state"], "messages": store.messages(cid, after),
-                "header": {"brand": conv["brand"], "language": conv["language"]}}
+        return {"state": conv["state"], "messages": store.messages(cid, after), "header": {"brand": conv["brand"], "language": conv["language"]}}
 
     @app.post("/api/chat/{cid}/messages")
     def chat_send(cid: str, body: EvalMessage, request: Request):
@@ -305,6 +309,56 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
         bg.add_task(processor.process, eid)
         return {"status": "accepted", "event_id": eid}
 
+    # ------------------------------------------------------------------ WhatsApp (registered only when configured)
+    if s.whatsapp_token:
+
+        @app.get("/api/webhooks/whatsapp")
+        def whatsapp_verify(request: Request):
+            q = request.query_params
+            if q.get("hub.mode") != "subscribe" or not hmac.compare_digest(q.get("hub.verify_token", "").encode(), s.whatsapp_verify_token.encode()):
+                raise HTTPException(403, "verification failed")
+            return PlainTextResponse(q.get("hub.challenge", ""))
+
+        def whatsapp_inbound(payload: dict) -> None:
+            inbound, statuses = parse_webhook(payload)
+            tools.channel.receipts(statuses)
+            for m in inbound:
+                found = store.one("SELECT id FROM conversations WHERE customer_hash=? AND phone_enc IS NOT NULL ORDER BY updated_at DESC LIMIT 1", (customer_hash(m["from"]),))
+                if found:
+                    agent.handle(found["id"], m["text"], f"wa:{m['message_id']}"[:100])
+                else:
+                    log.info("whatsapp: message from a number with no conversation ignored")
+
+        @app.post("/api/webhooks/whatsapp")
+        async def whatsapp_receive(request: Request, x_hub_signature_256: str | None = Header(default=None)):
+            raw = await request.body()
+            if not valid_signature(s.whatsapp_app_secret, raw, x_hub_signature_256):
+                raise HTTPException(401, "invalid signature")
+            try:
+                payload = json.loads(raw)
+                if not isinstance(payload, dict):
+                    raise ValueError
+            except ValueError:
+                raise HTTPException(422, "body must be a JSON object")
+            try:  # answered only after processing, so the provider redelivers if we fail (message ids de-duplicate)
+                await run_in_threadpool(whatsapp_inbound, payload)
+            except Busy:
+                raise HTTPException(503, "busy, redeliver", headers={"Retry-After": "5"})
+            return {"ok": True}
+
+    # ------------------------------------------------------------------ voice key press (registered only when configured)
+    if s.twilio_sid:
+
+        @app.post("/api/webhooks/voice/{cid}")
+        async def voice_keypress(cid: str, request: Request, x_twilio_signature: str | None = Header(default=None)):
+            valid_cid(cid)
+            params = dict(parse_qsl((await request.body()).decode("utf-8", "replace"), keep_blank_values=True))
+            if not voice_signature(s.twilio_token, f"{s.public_base_url}/api/webhooks/voice/{cid}", params, x_twilio_signature):
+                raise HTTPException(401, "invalid signature")
+            if params.get("Digits") == "9" and store.get(cid):
+                await run_in_threadpool(agent.handle, cid, "STOP", f"voice-stop:{cid}")
+            return Response("<Response><Hangup/></Response>", media_type="application/xml")
+
     # ------------------------------------------------------------------ ops console API
     def since_days(days: int | None) -> str | None:
         if not days:
@@ -316,22 +370,53 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
         return d
 
     @app.get("/api/ops/conversations")
-    def ops_list(state: str | None = None, brand: str | None = None, reason: str | None = None, outcome: str | None = None,
-                 q: str | None = None, needs_attention: bool = False, language: str | None = None, escalation: str | None = None,
-                 writeback: str | None = None, urgent: bool = False, limit: int = Query(100, ge=1, le=500),
-                 queue: str | None = None, days: int | None = Query(None, ge=1, le=365),
-                 u: dict = Depends(ops("viewer"))):
-        rows = conversation_list(store, brands=u["brands"], state=state, brand=brand, reason=reason, outcome=outcome,
-                                 language=language, escalation=escalation, writeback=writeback, q=q,
-                                 needs_attention=needs_attention, urgent=urgent, limit=limit, queue=queue, since=since_days(days))
+    def ops_list(
+        state: str | None = None,
+        brand: str | None = None,
+        reason: str | None = None,
+        outcome: str | None = None,
+        q: str | None = None,
+        needs_attention: bool = False,
+        language: str | None = None,
+        escalation: str | None = None,
+        writeback: str | None = None,
+        urgent: bool = False,
+        limit: int = Query(100, ge=1, le=500),
+        queue: str | None = None,
+        days: int | None = Query(None, ge=1, le=365),
+        u: dict = Depends(ops("viewer")),
+    ):
+        rows = conversation_list(
+            store,
+            brands=u["brands"],
+            state=state,
+            brand=brand,
+            reason=reason,
+            outcome=outcome,
+            language=language,
+            escalation=escalation,
+            writeback=writeback,
+            q=q,
+            needs_attention=needs_attention,
+            urgent=urgent,
+            limit=limit,
+            queue=queue,
+            since=since_days(days),
+        )
         return {"count": len(rows), "conversations": rows}
 
     @app.get("/api/ops/conversations/{cid}")
     def ops_get(cid: str, u: dict = Depends(ops("viewer"))):
         conv = scoped_conv(cid, u)
         messages, runs, escs = store.messages(cid), store.tool_runs(cid), store.escalations(cid)
-        return {"conversation": public(conv), "messages": messages, "timeline": store.timeline(cid=cid), "tool_runs": runs,
-                "escalations": escs, "case": case_summary(conv, messages, runs, escs, s.high_value_inr)}
+        return {
+            "conversation": public(conv),
+            "messages": messages,
+            "timeline": store.timeline(cid=cid),
+            "tool_runs": runs,
+            "escalations": escs,
+            "case": case_summary(conv, messages, runs, escs, s.high_value_inr),
+        }
 
     @app.get("/api/ops/shipments/{awb}/timeline")
     def ops_timeline(awb: str, tms: bool = False, u: dict = Depends(ops("viewer"))):
@@ -416,8 +501,15 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
 
     @app.get("/api/ops/status")
     def ops_status(u: dict = Depends(ops("viewer"))):
-        return {"channel": "simulated", "storage_ephemeral": s.storage_ephemeral, "database": "postgresql" if store.postgres else "sqlite",
-                "automation": automation_state(store, s), "eval_endpoints": s.eval_enabled, "polling": s.poll_enabled}
+        return {
+            "channel": "whatsapp" if s.whatsapp_token else "simulated",
+            "voice_calls": bool(s.twilio_sid),
+            "storage_ephemeral": s.storage_ephemeral,
+            "database": "postgresql" if store.postgres else "sqlite",
+            "automation": automation_state(store, s),
+            "eval_endpoints": s.eval_enabled,
+            "polling": s.poll_enabled,
+        }
 
     @app.post("/api/ops/safety/arm")
     def ops_arm(body: Arm, u: dict = Depends(ops("admin"))):

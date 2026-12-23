@@ -1,4 +1,5 @@
 """Safety invariants, stated as tests. Scripted and deterministic: they show these inputs are safe, not all inputs."""
+
 import json
 from pathlib import Path
 

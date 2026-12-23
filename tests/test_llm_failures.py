@@ -1,4 +1,5 @@
 """The LLM layer must fail closed: bad output, timeouts, 429s and 5xx never cause an action or a false 'done'."""
+
 import dataclasses
 import json
 
@@ -20,18 +21,21 @@ def ok(intents, **extra):
     return httpx.Response(200, json={"content": [{"type": "text", "text": json.dumps(body)}], "usage": {"input_tokens": 100, "output_tokens": 20}})
 
 
-@pytest.mark.parametrize("handler", [
-    lambda r: httpx.Response(200, json={"content": [{"type": "text", "text": "I'm sorry, I can't"}]}),            # prose
-    lambda r: httpx.Response(200, json={"content": [{"type": "text", "text": "[1,2,3]"}]}),                      # wrong JSON type
-    lambda r: httpx.Response(200, json=[1, 2]),                                                                   # wrong envelope
-    lambda r: httpx.Response(200, json={"content": "nope", "usage": "x"}),
-    lambda r: httpx.Response(200, content=b"<html>gateway</html>"),                                              # not JSON
-    lambda r: httpx.Response(429, headers={"retry-after": "0"}, json={"error": {"type": "rate_limit_error"}}),
-    lambda r: httpx.Response(529, json={"error": {"type": "overloaded_error"}}),
-    lambda r: httpx.Response(401, json={"error": {"type": "authentication_error"}}),
-    lambda r: (_ for _ in ()).throw(httpx.ReadTimeout("slow")),
-    lambda r: (_ for _ in ()).throw(httpx.ConnectError("down")),
-])
+@pytest.mark.parametrize(
+    "handler",
+    [
+        lambda r: httpx.Response(200, json={"content": [{"type": "text", "text": "I'm sorry, I can't"}]}),  # prose
+        lambda r: httpx.Response(200, json={"content": [{"type": "text", "text": "[1,2,3]"}]}),  # wrong JSON type
+        lambda r: httpx.Response(200, json=[1, 2]),  # wrong envelope
+        lambda r: httpx.Response(200, json={"content": "nope", "usage": "x"}),
+        lambda r: httpx.Response(200, content=b"<html>gateway</html>"),  # not JSON
+        lambda r: httpx.Response(429, headers={"retry-after": "0"}, json={"error": {"type": "rate_limit_error"}}),
+        lambda r: httpx.Response(529, json={"error": {"type": "overloaded_error"}}),
+        lambda r: httpx.Response(401, json={"error": {"type": "authentication_error"}}),
+        lambda r: (_ for _ in ()).throw(httpx.ReadTimeout("slow")),
+        lambda r: (_ for _ in ()).throw(httpx.ConnectError("down")),
+    ],
+)
 def test_llm_failure_never_acts_or_claims_success(world, handler, monkeypatch):
     monkeypatch.setattr("time.sleep", lambda s: None)
     ag = agent_with_llm(world, handler)
@@ -112,8 +116,12 @@ def test_openai_compatible_provider_works_and_fails_closed(world):
     assert seen["url"] == "https://free.example/v1/chat/completions" and seen["auth"] == "Bearer free-key"
     assert "Asha" not in seen["body"] and not world.fake.write_log
     assert world.store.get(cid)["state"] == "AWAITING_CONFIRMATION"
-    for bad in (httpx.Response(200, json={"choices": []}), httpx.Response(200, json={"choices": [{"message": {"content": None}}]}),
-                httpx.Response(429, json={}), httpx.Response(403, json={})):
+    for bad in (
+        httpx.Response(200, json={"choices": []}),
+        httpx.Response(200, json={"choices": [{"message": {"content": None}}]}),
+        httpx.Response(429, json={}),
+        httpx.Response(403, json={}),
+    ):
         ag2 = Agent(world.store, world.tools, s, LLMNLU(world.store, s, transport=httpx.MockTransport(lambda r, b=bad: b)))
         c2, _ = ag2.start("DLVT0002", f"k{id(bad)}")
         assert ag2.handle(c2, "hmmmm odd") and not [w for w in world.fake.write_log if w["awb"] == "DLVT0002"]

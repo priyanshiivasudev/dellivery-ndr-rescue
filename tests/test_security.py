@@ -37,9 +37,17 @@ def test_ops_and_internal_endpoints_are_not_public_in_production(tmp_path):
     c = build_client(tmp_path, app_env="production", secret_key="x" * 32, webhook_secret="w" * 20)
     cid = start(c).json()["conversation_id"]  # eval endpoints stay open for the evaluator
     assert c.post(f"/api/eval/conversations/{cid}/messages", json={"text": "kal subah"}).status_code == 200
-    for method, path in [("get", "/api/ops/conversations"), ("get", f"/api/ops/conversations/{cid}"), ("get", "/api/ops/metrics"),
-                         ("get", "/api/ops/events"), ("post", "/api/ops/tick"), ("post", "/api/ops/ingest"), ("post", f"/api/ops/conversations/{cid}/takeover"),
-                         ("post", "/api/chat/start"), ("get", "/api/ops/shipments/DLVT0001/timeline")]:
+    for method, path in [
+        ("get", "/api/ops/conversations"),
+        ("get", f"/api/ops/conversations/{cid}"),
+        ("get", "/api/ops/metrics"),
+        ("get", "/api/ops/events"),
+        ("post", "/api/ops/tick"),
+        ("post", "/api/ops/ingest"),
+        ("post", f"/api/ops/conversations/{cid}/takeover"),
+        ("post", "/api/chat/start"),
+        ("get", "/api/ops/shipments/DLVT0001/timeline"),
+    ]:
         assert getattr(c, method)(path).status_code == 401, path
     assert c.get("/api/ops/metrics", headers={"x-ops-token": "wrong-token-wrong-token"}).status_code == 401
 
@@ -67,8 +75,11 @@ def test_tms_key_is_never_stored_in_clear_or_returned(tmp_path):
     cid = start(c, SECRET_KEY).json()["conversation_id"]
     c.post(f"/api/eval/conversations/{cid}/messages", json={"text": "kal subah"})
     c.post(f"/api/eval/conversations/{cid}/messages", json={"text": "haan"})
-    for body in (c.get(f"/api/chat/{cid}/messages").text, c.get(f"/api/ops/conversations/{cid}", headers={"x-ops-token": "vwr"}).text,
-                 c.get("/api/ops/metrics", headers={"x-ops-token": "vwr"}).text):
+    for body in (
+        c.get(f"/api/chat/{cid}/messages").text,
+        c.get(f"/api/ops/conversations/{cid}", headers={"x-ops-token": "vwr"}).text,
+        c.get("/api/ops/metrics", headers={"x-ops-token": "vwr"}).text,
+    ):
         assert SECRET_KEY not in body
     if PG_URL:  # no database file to read: dump every column of the tables that could hold it
         st = c.app.state.store
@@ -92,6 +103,7 @@ def test_persisted_tool_records_do_not_hold_the_customers_address(tmp_path):
 
 def test_log_masking_covers_conversation_ids_and_llm_keys(caplog):
     from app.pii import install_log_masking, mask_text
+
     install_log_masking()
     assert "[CONV]" in mask_text("GET /api/chat/" + "ab" * 16 + "/messages") and "gsk_" not in mask_text("key gsk_abcdefghijklmnopqrstuvwx")
     with caplog.at_level(logging.INFO):

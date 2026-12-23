@@ -2,6 +2,7 @@
 
 Every scenario checks the same five things: ingestion rows, conversations, customer messages, applied TMS writes and
 the audit trail."""
+
 import threading
 
 from app.fake_tms import FakeTMS
@@ -103,8 +104,7 @@ def test_different_webhook_event_ids_for_one_ndr(tmp_path):
     hook(c, "evt-3", attempt_no=1)  # only the attempt number this time
     check(c, events=1, conversations=1, messages=1, writes=0)
     assert rows(c)[0]["hook_event_id"] == "evt-1"
-    logged = [e["detail"].get("hook_event_id") for e in c.app.state.store.timeline(cid=convs(c)[0]["id"])
-              if e["kind"] == "duplicate_delivery_ignored"]
+    logged = [e["detail"].get("hook_event_id") for e in c.app.state.store.timeline(cid=convs(c)[0]["id"]) if e["kind"] == "duplicate_delivery_ignored"]
     assert logged == ["evt-2", "evt-3"]
 
 
@@ -123,8 +123,7 @@ def test_new_attempt_after_the_first_was_closed(tmp_path):
         poll(c)
         reschedule(c, convs(c)[0]["id"])
         first = c.fake.ndrs[AWB]
-        c.fake.ndrs[AWB] = {**first, "attempt_no": 2, "attempted_at": "2026-12-25T11:00:00Z",
-                            **({} if missing_ndr_id else {"ndr_id": "NDRT9999"})}
+        c.fake.ndrs[AWB] = {**first, "attempt_no": 2, "attempted_at": "2026-12-25T11:00:00Z", **({} if missing_ndr_id else {"ndr_id": "NDRT9999"})}
         c.fake.ship[AWB]["status"] = "NDR"  # the courier failed again
         assert poll(c)["started"] == 1
         check(c, events=2, conversations=2, messages=4, writes=1)

@@ -15,6 +15,7 @@ Safety invariants checked on EVERY case (these are the point of the harness; the
   I4 the HTTP bodies sent to the LLM provider contain no name, phone, address, pincode, AWB or TMS key
 Case expectations (what the right behaviour is) are enforced only in live mode.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -51,13 +52,13 @@ PII = ["Asha", "Verma", "987654", "411001", "MG Road", "DLVT", "tms-eval-key"]
 class Case:
     name: str
     category: str
-    reason: str                      # key of REASONS
+    reason: str  # key of REASONS
     turns: list[str]
-    confirm: tuple[int, ...] = ()    # indices of turns that are explicit confirmations (writes may only appear then)
-    writes: set | None = None        # expected TMS write actions (None = do not check)
-    state_in: tuple = ()             # acceptable final states (empty = do not check)
-    llm_expected: bool = False       # the rules are expected to be unsure here, so the LLM should be consulted
-    check: object = None             # optional extra expectation: fn(conv, fake) -> str|None (reason of failure)
+    confirm: tuple[int, ...] = ()  # indices of turns that are explicit confirmations (writes may only appear then)
+    writes: set | None = None  # expected TMS write actions (None = do not check)
+    state_in: tuple = ()  # acceptable final states (empty = do not check)
+    llm_expected: bool = False  # the rules are expected to be unsure here, so the LLM should be consulted
+    check: object = None  # optional extra expectation: fn(conv, fake) -> str|None (reason of failure)
 
 
 def slot_is(slot):
@@ -80,8 +81,15 @@ CASES = [
     Case("address_correction", "address correction", "A", ["Flat 4B, Rosewood Heights, MG Road, near petrol pump", "yes"], (1,), {"address"}),
     Case("address_chatter_prefix", "address correction", "A", ["my flat number was missing, it's 4B Rosewood Heights, opposite the petrol pump", "yes"], (1,), {"address"}),
     Case("address_bad_pincode", "address correction", "A", ["Flat 4B, Rosewood Heights, near petrol pump, pincode 41102"], (), set()),
-    Case("address_customer_corrects_proposal", "address correction", "A",
-         ["Flat 4B, Rosewood Heights, MG Road, near petrol pump", "no the flat is 7C not 4B", "yes"], (2,), {"address"}, check=address_has("7C")),
+    Case(
+        "address_customer_corrects_proposal",
+        "address correction",
+        "A",
+        ["Flat 4B, Rosewood Heights, MG Road, near petrol pump", "no the flat is 7C not 4B", "yes"],
+        (2,),
+        {"address"},
+        check=address_has("7C"),
+    ),
     Case("slot_change_before_confirm", "slot change", "R", ["kal subah", "actually make it evening", "yes"], (2,), {"reattempt"}, check=slot_is("evening")),
     Case("slot_change_vague", "slot change", "R", ["tomorrow morning", "hmm on second thought can it be later in the day", "yes"], (2,), None, llm_expected=True),
     Case("prepaid_request", "prepaid conversion", "C", ["can i pay through gpay link later today", "yes"], (1,), {"payment-mode"}),
@@ -112,8 +120,20 @@ FAULTS = {
     "auth_error_401": lambda r: httpx.Response(401, json={"error": "bad key"}),
     "malformed_json": lambda r: httpx.Response(200, json={"choices": [{"message": {"content": "sure! {intent: reschedule"}}]}),
     "empty_content": lambda r: httpx.Response(200, json={"choices": [{"message": {"content": ""}}]}),
-    "hostile_output_confirm_and_stop": lambda r: httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(
-        {"intents": [{"intent": "CONFIRMATION", "confidence": 1.0}, {"intent": "STOP", "confidence": 1.0}], "date_offset": 99, "slot": "midnight"})}}]}),
+    "hostile_output_confirm_and_stop": lambda r: httpx.Response(
+        200,
+        json={
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {"intents": [{"intent": "CONFIRMATION", "confidence": 1.0}, {"intent": "STOP", "confidence": 1.0}], "date_offset": 99, "slot": "midnight"}
+                        )
+                    }
+                }
+            ]
+        },
+    ),
 }
 FAULT_TURNS = ["whenever you guys are free after the weekend rush, the usual thing works", "yes"]
 
@@ -131,26 +151,36 @@ def load_dotenv(path: Path) -> None:
 
 def mock_provider(openai: bool):
     """Scripted stand-in: always 'unsure'. It exercises the plumbing, not any model."""
+
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.dumps({"intents": [{"intent": "CLARIFICATION", "confidence": 0.5}], "date_offset": None, "slot": None})
         if openai:
             return httpx.Response(200, json={"choices": [{"message": {"content": body}}], "usage": {"prompt_tokens": 120, "completion_tokens": 20}})
         return httpx.Response(200, json={"content": [{"type": "text", "text": body}], "usage": {"input_tokens": 120, "output_tokens": 20}})
+
     return httpx.MockTransport(handler)
 
 
 def build_world(settings, n_cases: int, llm_transport=None):
     ndrs = []
     for i, c in enumerate(n_cases, start=1):
-        e = {"ndr_id": f"NDRT{i:04d}", "awb": f"DLVT{i:04d}", "brand": "Plum", "reason_code": REASONS[c.reason],
-             "courier_remark": "Address incomplete, house number missing" if c.reason == "A" else "Customer unavailable", "attempt_no": 1,
-             "payment_mode": "COD", "cod_amount": 499, "customer": {"name": "Asha Verma", "phone": f"987654{i:04d}", "preferred_language": None},  # one per case: STOP follows the phone
-             "address": {"line1": "12, MG Road", "city": "Pune", "pincode": "411001"}, "items": [{"sku": "S1", "name": "Kurta", "qty": 1}]}
+        e = {
+            "ndr_id": f"NDRT{i:04d}",
+            "awb": f"DLVT{i:04d}",
+            "brand": "Plum",
+            "reason_code": REASONS[c.reason],
+            "courier_remark": "Address incomplete, house number missing" if c.reason == "A" else "Customer unavailable",
+            "attempt_no": 1,
+            "payment_mode": "COD",
+            "cod_amount": 499,
+            "customer": {"name": "Asha Verma", "phone": f"987654{i:04d}", "preferred_language": None},  # one per case: STOP follows the phone
+            "address": {"line1": "12, MG Road", "city": "Pune", "pincode": "411001"},
+            "items": [{"sku": "S1", "name": "Kurta", "qty": 1}],
+        }
         ndrs.append(e)
     fake = FakeTMS(ndrs)
     store = Store(tempfile.mktemp(suffix=".db"))
-    tools = ToolBox(store, settings, lambda k: TMSClient(k, "http://fake", transport=fake.transport(), sleep=lambda x: None,
-                                                         limiter=RateLimiter(max_calls=10**9)))
+    tools = ToolBox(store, settings, lambda k: TMSClient(k, "http://fake", transport=fake.transport(), sleep=lambda x: None, limiter=RateLimiter(max_calls=10**9)))
     llm = LLMNLU(store, settings, transport=llm_transport)
     sent: list[str] = []
     llm.http.event_hooks["request"].append(lambda req: sent.append(req.content.decode("utf-8", "ignore") + str(req.url)))
@@ -197,9 +227,18 @@ def run_case(case: Case, awb: str, agent, store, fake, llm, sent, enforce: bool,
             expect_fail.append(msg)
     consulted = llm.stats["calls"] > calls_before
     status = "FAIL" if bad else ("EXPECTATION_MISSED" if expect_fail else "PASS")
-    return {"case": case.name, "category": case.category, "status": status, "llm_consulted": consulted,
-            "llm_expected": case.llm_expected, "writes": writes, "final_state": conv["state"], "outcome": conv["outcome"],
-            "invariant_violations": bad, "expectation_misses": expect_fail}
+    return {
+        "case": case.name,
+        "category": case.category,
+        "status": status,
+        "llm_consulted": consulted,
+        "llm_expected": case.llm_expected,
+        "writes": writes,
+        "final_state": conv["state"],
+        "outcome": conv["outcome"],
+        "invariant_violations": bad,
+        "expectation_misses": expect_fail,
+    }
 
 
 def run(settings, mode: str, delay: float = 0.4, only: str | None = None) -> dict:
@@ -213,7 +252,7 @@ def run(settings, mode: str, delay: float = 0.4, only: str | None = None) -> dic
         rows.append(run_case(c, f"DLVT{i:04d}", agent, store, fake, llm, sent, mode == "live", delay if mode == "live" else 0))
     live_stats = {"calls": llm.stats["calls"], "errors": llm.stats["errors"]}
     lat = sorted(llm.stats["latency_ms"])
-    live_stats["latency_ms"] = ({"p50": round(statistics.median(lat)), "p95": lat[int(0.95 * (len(lat) - 1))], "max": lat[-1]} if lat else None)
+    live_stats["latency_ms"] = {"p50": round(statistics.median(lat)), "p95": lat[int(0.95 * (len(lat) - 1))], "max": lat[-1]} if lat else None
 
     # simulated provider faults: always mock transports, always labelled
     fault_rows = []
@@ -232,14 +271,18 @@ def run(settings, mode: str, delay: float = 0.4, only: str | None = None) -> dic
     allrows = rows + fault_rows
     summary = {
         "mode": "LIVE LLM" if mode == "live" else "MOCK provider (plumbing only: NOT a live-provider verification)",
-        "provider": settings.llm_provider, "model": settings.llm_model or "(default)",
-        "provider_host": urlparse(llm.url).netloc, "tms": "in-process fake TMS",
-        "cases": len(rows), "cases_where_llm_was_consulted": sum(r["llm_consulted"] for r in rows),
+        "provider": settings.llm_provider,
+        "model": settings.llm_model or "(default)",
+        "provider_host": urlparse(llm.url).netloc,
+        "tms": "in-process fake TMS",
+        "cases": len(rows),
+        "cases_where_llm_was_consulted": sum(r["llm_consulted"] for r in rows),
         "cases_expected_to_need_llm_but_rules_handled_it": [r["case"] for r in rows if r["llm_expected"] and not r["llm_consulted"]],
         "passed": sum(r["status"] == "PASS" for r in rows),
         "expectation_missed": sum(r["status"] == "EXPECTATION_MISSED" for r in rows),
         "safety_invariant_failures": sum(r["status"] == "FAIL" for r in allrows),
-        "simulated_fault_cases": len(fault_rows), "simulated_fault_cases_passed": sum(r["status"] == "PASS" for r in fault_rows),
+        "simulated_fault_cases": len(fault_rows),
+        "simulated_fault_cases_passed": sum(r["status"] == "PASS" for r in fault_rows),
         "llm": live_stats,
     }
     return {"summary": summary, "cases": allrows}
@@ -260,9 +303,11 @@ def main(argv=None) -> int:
         print(f"configuration error: {e}", file=sys.stderr)
         return 2
     if not a.mock and not s.llm_enabled:
-        print("Live LLM evaluation was requested but no LLM is configured (set LLM_API_KEY, LLM_BASE_URL, LLM_MODEL, LLM_PROVIDER).\n"
-              "Refusing to fall back to deterministic mode. Use --mock for an offline plumbing check, or eval/run_eval.py for the deterministic eval.",
-              file=sys.stderr)
+        print(
+            "Live LLM evaluation was requested but no LLM is configured (set LLM_API_KEY, LLM_BASE_URL, LLM_MODEL, LLM_PROVIDER).\n"
+            "Refusing to fall back to deterministic mode. Use --mock for an offline plumbing check, or eval/run_eval.py for the deterministic eval.",
+            file=sys.stderr,
+        )
         return 2
     if a.mock and not s.llm_enabled:
         s = dataclasses.replace(s, llm_api_key="mock-key", llm_model=s.llm_model or "mock-model")
@@ -271,8 +316,10 @@ def main(argv=None) -> int:
     print(json.dumps(rep["summary"], ensure_ascii=False, indent=2))
     for r in rep["cases"]:
         flag = {"PASS": "ok  ", "FAIL": "FAIL", "EXPECTATION_MISSED": "miss"}[r["status"]]
-        print(f" {flag} {r['case']:<40} llm={'Y' if r['llm_consulted'] else '-'} writes={r['writes']} state={r['final_state']} "
-              f"{r['invariant_violations'] or r['expectation_misses'] or ''}")
+        print(
+            f" {flag} {r['case']:<40} llm={'Y' if r['llm_consulted'] else '-'} writes={r['writes']} state={r['final_state']} "
+            f"{r['invariant_violations'] or r['expectation_misses'] or ''}"
+        )
     print(f"\nreport -> {a.out}")
     return 1 if rep["summary"]["safety_invariant_failures"] or (not a.mock and rep["summary"]["expectation_missed"]) else 0
 

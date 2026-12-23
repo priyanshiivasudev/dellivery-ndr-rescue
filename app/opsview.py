@@ -11,6 +11,7 @@ Definitions
 * action confirmed   that write was verified against the TMS. This is not a rescue.
 * rescued            the TMS reports DELIVERED after a confirmed action.
 """
+
 from __future__ import annotations
 
 import statistics
@@ -26,10 +27,21 @@ BLOCKED = ("EXTERNAL_CHANGE", "SHIPMENT_ALREADY", "OPTED_OUT")  # our own guards
 OPEN_STATES = ("AWAITING_RESPONSE", "COLLECTING_INFORMATION", "AWAITING_CONFIRMATION", "CONTACTED")
 STUCK_CONFIRMATION_MIN = 30
 # highest first: the order of the urgent queue
-PRIORITY = [("tms_outcome_unknown", 90), ("tms_write_failed", 80), ("fraud_concern", 75), ("human_requested", 70),
-            ("concurrent_tms_change", 65), ("abuse_or_complaint", 60), ("unsupported_reason", 55), ("repeated_confusion", 50),
-            ("repeated_delivery_failures", 45), ("repeated_bad_address", 40), ("high_value_cod", 35),
-            ("stuck_awaiting_confirmation", 30), ("escalated_unowned", 20)]
+PRIORITY = [
+    ("tms_outcome_unknown", 90),
+    ("tms_write_failed", 80),
+    ("fraud_concern", 75),
+    ("human_requested", 70),
+    ("concurrent_tms_change", 65),
+    ("abuse_or_complaint", 60),
+    ("unsupported_reason", 55),
+    ("repeated_confusion", 50),
+    ("repeated_delivery_failures", 45),
+    ("repeated_bad_address", 40),
+    ("high_value_cod", 35),
+    ("stuck_awaiting_confirmation", 30),
+    ("escalated_unowned", 20),
+]
 MIN_SAMPLE = 10  # below this many conversations a percentage is not shown, only the counts
 QUEUES = ("needs_human", "tms_problem", "awaiting_tms", "awaiting_customer", "new", "completed", "opted_out")
 
@@ -45,8 +57,7 @@ def _mins(a: str | None, b: str | None) -> float | None:
 
 def _spread(values: list) -> dict:
     v = sorted(m for m in values if m is not None)
-    return {"median": round(statistics.median(v), 2) if v else None, "p90": round(v[int(0.9 * (len(v) - 1))], 2) if v else None,
-            "count": len(v)}
+    return {"median": round(statistics.median(v), 2) if v else None, "p90": round(v[int(0.9 * (len(v) - 1))], 2) if v else None, "count": len(v)}
 
 
 def _in(column: str, values) -> tuple[str, tuple]:
@@ -82,14 +93,15 @@ def metrics(store: Store, brand: str | list[str] | None = None, since: str | Non
     brands = [brand] if isinstance(brand, str) and brand else (list(brand) if brand is not None and brand != "" else None)
     scope = _filter(brands, since, until)
     where, args = (f"WHERE {scope[0]}", scope[1]) if scope[1] or brands is not None else ("", ())
-    rows = store.q("SELECT id,awb,brand,reason_code,language,state,outcome,workflow,review_flag,contacted_at,resolved_at,"
-                   f"last_customer_at,reminder_sent,opted_out,delivered_at FROM conversations {where}", args)
+    rows = store.q(
+        "SELECT id,awb,brand,reason_code,language,state,outcome,workflow,review_flag,contacted_at,resolved_at,"
+        f"last_customer_at,reminder_sent,opted_out,delivered_at FROM conversations {where}",
+        args,
+    )
     cond, cargs = _scope(brands, since=since, until=until)
     runs = store.q(f"SELECT conv_id,tool,status,error FROM tool_runs WHERE {cond}", cargs)
-    timeline = store.q("SELECT conv_id,kind,detail FROM timeline WHERE kind IN ('customer_confirmed','reminder_sent','intent_classified') "
-                       f"AND {cond}", cargs)
-    cost = store.one("SELECT COALESCE(SUM(cost_inr),0) AS c, COALESCE(SUM(in_tokens),0) AS i, COALESCE(SUM(out_tokens),0) AS o,"
-                     f" COUNT(*) AS n FROM llm_usage WHERE {cond}", cargs)
+    timeline = store.q(f"SELECT conv_id,kind,detail FROM timeline WHERE kind IN ('customer_confirmed','reminder_sent','intent_classified') AND {cond}", cargs)
+    cost = store.one(f"SELECT COALESCE(SUM(cost_inr),0) AS c, COALESCE(SUM(in_tokens),0) AS i, COALESCE(SUM(out_tokens),0) AS o, COUNT(*) AS n FROM llm_usage WHERE {cond}", cargs)
     blocked = {r["conv_id"] for r in store.q(f"SELECT DISTINCT conv_id FROM escalations WHERE blocking=1 AND {cond}", cargs)}
 
     contacted = [r for r in rows if r["contacted_at"]]
@@ -99,13 +111,13 @@ def metrics(store: Store, brand: str | list[str] | None = None, since: str | Non
     delivered = [r for r in acted if r["delivered_at"]]
     resolved = [r for r in contacted if r["state"] in ("RESOLVED", "REFUSED")]
     agreed = {e["conv_id"] for e in timeline if e["kind"] == "customer_confirmed"} & ids
-    agreed_reattempt = {e["conv_id"] for e in timeline
-                        if e["kind"] == "customer_confirmed" and (e["detail"] or {}).get("action") == "reattempt"} & ids
-    attempted = {r["conv_id"] for r in runs
-                 if r["tool"] in RECOVERY_TOOLS and not str(r["error"] or "").startswith(BLOCKED)} & ids
+    agreed_reattempt = {e["conv_id"] for e in timeline if e["kind"] == "customer_confirmed" and (e["detail"] or {}).get("action") == "reattempt"} & ids
+    attempted = {r["conv_id"] for r in runs if r["tool"] in RECOVERY_TOOLS and not str(r["error"] or "").startswith(BLOCKED)} & ids
     confirmed = {r["conv_id"] for r in runs if r["tool"] in RECOVERY_TOOLS and r["status"] in ("success", "noop")} & ids
-    ops = {k: len([r for r in runs if r["status"] in v]) for k, v in
-           (("successful", ("success", "noop")), ("failed", ("failed",)), ("unknown", ("unknown",)), ("pending", ("pending",)))}
+    ops = {
+        k: len([r for r in runs if r["status"] in v])
+        for k, v in (("successful", ("success", "noop")), ("failed", ("failed",)), ("unknown", ("unknown",)), ("pending", ("pending",)))
+    }
     ops["total"] = len(runs)
     review = [r for r in rows if r["workflow"] == "human_review"]
     reasons: dict[str, int] = {}
@@ -173,17 +185,21 @@ def metrics(store: Store, brand: str | list[str] | None = None, since: str | Non
         "tool_success_rate_pct": round(100 * ops["successful"] / len(runs), 1) if runs else None,
         "events": store.event_counts(brands, since),
         "ai_price_configured": priced,
-        "llm": {"calls": cost["n"], "tokens_in": cost["i"], "tokens_out": cost["o"],
-                "cost_inr": None if spend is None else round(spend, 4)},
+        "llm": {"calls": cost["n"], "tokens_in": cost["i"], "tokens_out": cost["o"], "cost_inr": None if spend is None else round(spend, 4)},
         "ai_cost_per_conversation_inr": per(n),
         "cost_per_recovery_action_inr": per(len(acted)),
         "cost_per_rescue_inr": per(len(delivered)),
         "estimated_rtos_avoided": len(delivered),
-        "potential_rto_saved_inr": saved(acted),      # estimate IF every confirmed action ends in delivery
+        "potential_rto_saved_inr": saved(acted),  # estimate IF every confirmed action ends in delivery
         "estimated_rto_saved_inr": saved(delivered),  # estimate for deliveries the TMS has confirmed
-        "assumptions": {"rto_cost_inr": default_cost, "rto_cost_by_brand": costs,
-                        "note": "Savings are estimates: assumed freight cost per RTO, and every delivery counted would otherwise have returned."},
-        "by_brand": by("brand"), "by_reason": by("reason_code"), "by_language": by("language"),
+        "assumptions": {
+            "rto_cost_inr": default_cost,
+            "rto_cost_by_brand": costs,
+            "note": "Savings are estimates: assumed freight cost per RTO, and every delivery counted would otherwise have returned.",
+        },
+        "by_brand": by("brand"),
+        "by_reason": by("reason_code"),
+        "by_language": by("language"),
     }
 
 
@@ -202,17 +218,24 @@ def _by_language(contacted: list[dict], timeline: list[dict], blocked: set, runs
     for lang in sorted({r["language"] or "unknown" for r in contacted}):
         rows = [r for r in contacted if (r["language"] or "unknown") == lang]
         ids = {r["id"] for r in rows}
-        count = {"responded": sum(bool(r["last_customer_at"]) for r in rows),
-                 "resolved": sum(r["state"] in ("RESOLVED", "REFUSED") for r in rows),
-                 "refusal_detected": sum(bool(seen.get(i, set()) & {"REFUSAL", "NOT_ORDERED"}) for i in ids),
-                 "confirmed_action": len(ids & confirmed),
-                 "unclear_reply": sum(bool(seen.get(i, set()) & {"ACKNOWLEDGEMENT", "UNCLEAR_REFUSAL"}) for i in ids),
-                 "escalated": len(ids & blocked),
-                 "failed_or_unknown_write": len(ids & broken)}
+        count = {
+            "responded": sum(bool(r["last_customer_at"]) for r in rows),
+            "resolved": sum(r["state"] in ("RESOLVED", "REFUSED") for r in rows),
+            "refusal_detected": sum(bool(seen.get(i, set()) & {"REFUSAL", "NOT_ORDERED"}) for i in ids),
+            "confirmed_action": len(ids & confirmed),
+            "unclear_reply": sum(bool(seen.get(i, set()) & {"ACKNOWLEDGEMENT", "UNCLEAR_REFUSAL"}) for i in ids),
+            "escalated": len(ids & blocked),
+            "failed_or_unknown_write": len(ids & broken),
+        }
         scores = [s for i in ids for s in confidence.get(i, [])]
-        out[lang] = {"contacted": len(rows), **count, "enough_data": len(rows) >= MIN_SAMPLE,
-                     "pct": {k: round(100 * v / len(rows), 1) for k, v in count.items()} if len(rows) >= MIN_SAMPLE else None,
-                     "mean_nlu_confidence": round(sum(scores) / len(scores), 2) if scores else None, "messages_scored": len(scores)}
+        out[lang] = {
+            "contacted": len(rows),
+            **count,
+            "enough_data": len(rows) >= MIN_SAMPLE,
+            "pct": {k: round(100 * v / len(rows), 1) for k, v in count.items()} if len(rows) >= MIN_SAMPLE else None,
+            "mean_nlu_confidence": round(sum(scores) / len(scores), 2) if scores else None,
+            "messages_scored": len(scores),
+        }
     return out
 
 
@@ -287,16 +310,33 @@ def _priority_reasons(c: dict, writeback: str, escalations: list[dict], bad_addr
     return [name for name, _ in PRIORITY if name in found]
 
 
-def conversation_list(store: Store, *, brands: list[str] | None = None, state=None, brand=None, reason=None, outcome=None,
-                      language=None, escalation=None, writeback=None, q=None, needs_attention=False, urgent=False,
-                      limit: int = 100, queue=None, since=None) -> list[dict]:
+def conversation_list(
+    store: Store,
+    *,
+    brands: list[str] | None = None,
+    state=None,
+    brand=None,
+    reason=None,
+    outcome=None,
+    language=None,
+    escalation=None,
+    writeback=None,
+    q=None,
+    needs_attention=False,
+    urgent=False,
+    limit: int = 100,
+    queue=None,
+    since=None,
+) -> list[dict]:
     """`brands` is the caller's authorisation scope; `brand` is a filter chosen in the console."""
-    sql = ("SELECT c.id,c.awb,c.brand,c.reason_code,c.state,c.workflow,c.language,c.outcome,c.human_owner,c.customer_first_name,"
-           "c.created_at,c.updated_at,c.contacted_at,c.resolved_at,c.last_customer_at,c.last_agent_at,c.misunderstood,"
-           "c.reminder_sent,c.reminder_due_at,c.review_flag,c.opted_out,c.delivered_at,c.pending,c.shipment_ctx,"
-           "(SELECT COUNT(*) FROM escalations e WHERE e.conv_id=c.id AND e.status IN ('open','taken')) AS open_escalations,"
-           "(SELECT text FROM messages m WHERE m.conv_id=c.id ORDER BY m.id DESC LIMIT 1) AS last_message "
-           "FROM conversations c WHERE 1=1")
+    sql = (
+        "SELECT c.id,c.awb,c.brand,c.reason_code,c.state,c.workflow,c.language,c.outcome,c.human_owner,c.customer_first_name,"
+        "c.created_at,c.updated_at,c.contacted_at,c.resolved_at,c.last_customer_at,c.last_agent_at,c.misunderstood,"
+        "c.reminder_sent,c.reminder_due_at,c.review_flag,c.opted_out,c.delivered_at,c.pending,c.shipment_ctx,"
+        "(SELECT COUNT(*) FROM escalations e WHERE e.conv_id=c.id AND e.status IN ('open','taken')) AS open_escalations,"
+        "(SELECT text FROM messages m WHERE m.conv_id=c.id ORDER BY m.id DESC LIMIT 1) AS last_message "
+        "FROM conversations c WHERE 1=1"
+    )
     args: list = []
     if brands is not None:
         cond, a = _in("c.brand", brands)
@@ -333,12 +373,17 @@ def conversation_list(store: Store, *, brands: list[str] | None = None, state=No
         wb = _writeback(mine)
         live = [e["reason"] for e in escs.get(c["id"], []) if e["status"] != "resolved"]
         c["pending_action"] = (c.pop("pending") or {}).get("action")
-        c.update(writeback=wb, failed_tool_runs=len([r for r in mine if r["status"] == "failed"]),
-                 escalation_reason=live[-1] if live else None, status_label=_status_label(c, wb),
-                 priority_reasons=_priority_reasons(c, wb, escs.get(c["id"], []), bad.get(c["id"], 0), now),
-                 minutes_since_customer=_mins(c["last_customer_at"], now.isoformat()),
-                 minutes_since_agent=_mins(c["last_agent_at"], now.isoformat()), reminder_scheduled=bool(c["reminder_due_at"]),
-                 queue=_queue(c, wb))
+        c.update(
+            writeback=wb,
+            failed_tool_runs=len([r for r in mine if r["status"] == "failed"]),
+            escalation_reason=live[-1] if live else None,
+            status_label=_status_label(c, wb),
+            priority_reasons=_priority_reasons(c, wb, escs.get(c["id"], []), bad.get(c["id"], 0), now),
+            minutes_since_customer=_mins(c["last_customer_at"], now.isoformat()),
+            minutes_since_agent=_mins(c["last_agent_at"], now.isoformat()),
+            reminder_scheduled=bool(c["reminder_due_at"]),
+            queue=_queue(c, wb),
+        )
         c.pop("shipment_ctx")  # holds the address: used for risk flags only, never returned
         if escalation and escalation not in [e["reason"] for e in escs.get(c["id"], [])]:
             continue

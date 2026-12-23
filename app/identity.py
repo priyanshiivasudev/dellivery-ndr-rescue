@@ -10,6 +10,7 @@ body may carry any subset of them, or none. So identity is a small set of fields
 
 A webhook `event_id` identifies a *delivery*, not an NDR: it is kept for audit and used as the row id only when the
 payload carries none of the fields above."""
+
 from __future__ import annotations
 
 import datetime as dt

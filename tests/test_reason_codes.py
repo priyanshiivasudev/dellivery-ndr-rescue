@@ -18,8 +18,13 @@ def start(c):
 
 
 def test_known_reason_codes_are_explicitly_mapped():
-    assert WORKFLOW_BY_REASON == {"CUSTOMER_NOT_REACHABLE": "reschedule", "FUTURE_DELIVERY_REQUESTED": "reschedule", "ADDRESS_ISSUE": "address",
-                                  "COD_NOT_READY": "prepaid", "CUSTOMER_REFUSED": "refusal"}
+    assert WORKFLOW_BY_REASON == {
+        "CUSTOMER_NOT_REACHABLE": "reschedule",
+        "FUTURE_DELIVERY_REQUESTED": "reschedule",
+        "ADDRESS_ISSUE": "address",
+        "COD_NOT_READY": "prepaid",
+        "CUSTOMER_REFUSED": "refusal",
+    }
 
 
 def test_known_reason_code_is_contacted(tmp_path):

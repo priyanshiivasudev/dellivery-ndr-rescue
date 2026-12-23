@@ -1,4 +1,5 @@
 """Messy, code-mixed and contradictory messages, and address edge cases."""
+
 import datetime as dt
 
 import httpx
@@ -13,16 +14,31 @@ def read(text, **kw):
     return N.classify(text, today=TODAY, **kw)
 
 
-@pytest.mark.parametrize("text", ["please don't cancel, I want it. tomorrow morning", "cancel mat karo, kal subah aa jao",
-                                  "कैंसिल मत करो, कल सुबह आइए", "cancel pannadhinga, naalaikku kaalai vaanga", "do not return it"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "please don't cancel, I want it. tomorrow morning",
+        "cancel mat karo, kal subah aa jao",
+        "कैंसिल मत करो, कल सुबह आइए",
+        "cancel pannadhinga, naalaikku kaalai vaanga",
+        "do not return it",
+    ],
+)
 def test_negated_refusal_is_not_a_refusal(text):
     assert not read(text).names & {"REFUSAL", "NOT_ORDERED", "REJECTION"}
 
 
-@pytest.mark.parametrize("text,offset,slot", [("not tomorrow, day after tomorrow evening", 2, "evening"),
-                                              ("kal nahi parso shaam ko", 2, "evening"), ("aaj nahi kal subah", 1, "morning"),
-                                              ("not in the evening, tomorrow morning", 1, "morning"),
-                                              ("naalaikku kaalai vaanga", 1, "morning"), ("naalai maalai", 1, "evening")])
+@pytest.mark.parametrize(
+    "text,offset,slot",
+    [
+        ("not tomorrow, day after tomorrow evening", 2, "evening"),
+        ("kal nahi parso shaam ko", 2, "evening"),
+        ("aaj nahi kal subah", 1, "morning"),
+        ("not in the evening, tomorrow morning", 1, "morning"),
+        ("naalaikku kaalai vaanga", 1, "morning"),
+        ("naalai maalai", 1, "evening"),
+    ],
+)
 def test_day_and_slot_in_code_mixed_messages(text, offset, slot):
     ents = read(text).entities
     assert (ents.get("date_offset"), ents.get("slot")) == (offset, slot)
@@ -33,9 +49,19 @@ def test_hesitation_is_not_consent(text):
     assert "CONFIRMATION" not in read(text, state="AWAITING_CONFIRMATION").names
 
 
-@pytest.mark.parametrize("text", ["please stop the delivery at the gate", "stop by tomorrow evening", "bus stop ke paas", "don't stop trying",
-                                  "the lift stops at floor 3", "don't message me before 10, I sleep late", "call mat karo abhi, shaam ko aana",
-                                  "send me a message when you are near"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "please stop the delivery at the gate",
+        "stop by tomorrow evening",
+        "bus stop ke paas",
+        "don't stop trying",
+        "the lift stops at floor 3",
+        "don't message me before 10, I sleep late",
+        "call mat karo abhi, shaam ko aana",
+        "send me a message when you are near",
+    ],
+)
 def test_stop_inside_a_sentence_is_not_an_opt_out(text):
     assert not N.is_stop(text)
 

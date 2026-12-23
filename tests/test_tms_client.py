@@ -1,4 +1,3 @@
-
 import httpx
 import pytest
 
@@ -7,8 +6,7 @@ from app.tms import RateLimiter, TMSAmbiguousWrite, TMSClient, TMSError, TMSUnav
 
 def client(handler, **kw):
     sleeps = []
-    c = TMSClient("k", "http://t", transport=httpx.MockTransport(handler), sleep=sleeps.append,
-                  limiter=RateLimiter(max_calls=10**9), **kw)
+    c = TMSClient("k", "http://t", transport=httpx.MockTransport(handler), sleep=sleeps.append, limiter=RateLimiter(max_calls=10**9), **kw)
     c.sleeps = sleeps
     return c
 

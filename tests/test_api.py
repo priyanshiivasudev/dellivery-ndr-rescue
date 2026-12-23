@@ -1,4 +1,3 @@
-
 import pytest
 from fastapi.testclient import TestClient
 
@@ -13,10 +12,8 @@ import dataclasses
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     fake = FakeTMS([ndr(1), ndr(2, "ADDRESS_ISSUE", "Address incomplete, house number missing")])
-    s = dataclasses.replace(get_settings(), eval_enabled=True, db_path=str(tmp_path / "t.db"),
-                            ops_tokens={"adm": "admin", "agt": "agent", "vwr": "viewer"})
-    app = create_app(s, lambda k: TMSClient(k, "http://f", transport=fake.transport(), sleep=lambda x: None,
-                                            limiter=RateLimiter(max_calls=10**9)), background=False)
+    s = dataclasses.replace(get_settings(), eval_enabled=True, db_path=str(tmp_path / "t.db"), ops_tokens={"adm": "admin", "agt": "agent", "vwr": "viewer"})
+    app = create_app(s, lambda k: TMSClient(k, "http://f", transport=fake.transport(), sleep=lambda x: None, limiter=RateLimiter(max_calls=10**9)), background=False)
     c = TestClient(app)
     c.fake = fake
     return c

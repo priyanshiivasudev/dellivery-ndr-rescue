@@ -7,6 +7,7 @@ The TMS API key is stored encrypted (Fernet, key derived from SECRET_KEY) and on
 client is built; it is never written to logs, timelines, or prompts. Customer phone numbers are stored
 masked; the web-chat channel does not need them.
 """
+
 from __future__ import annotations
 
 import base64
@@ -28,8 +29,21 @@ from cryptography.fernet import Fernet, InvalidToken
 
 from . import trace
 
-STATES = ["INITIALIZED", "CONTACTED", "AWAITING_RESPONSE", "COLLECTING_INFORMATION", "VALIDATING", "AWAITING_CONFIRMATION",
-          "EXECUTING_ACTION", "VERIFYING_ACTION", "RESOLVED", "REFUSED", "ESCALATED", "OPTED_OUT", "CLOSED"]
+STATES = [
+    "INITIALIZED",
+    "CONTACTED",
+    "AWAITING_RESPONSE",
+    "COLLECTING_INFORMATION",
+    "VALIDATING",
+    "AWAITING_CONFIRMATION",
+    "EXECUTING_ACTION",
+    "VERIFYING_ACTION",
+    "RESOLVED",
+    "REFUSED",
+    "ESCALATED",
+    "OPTED_OUT",
+    "CLOSED",
+]
 TERMINAL = {"RESOLVED", "REFUSED", "OPTED_OUT", "CLOSED"}
 
 SCHEMA = """
@@ -70,6 +84,10 @@ CREATE TABLE IF NOT EXISTS llm_usage(
   id INTEGER PRIMARY KEY AUTOINCREMENT, conv_id TEXT, in_tokens INTEGER, out_tokens INTEGER, cost_inr REAL, at TEXT);
 -- Opt-out suppression list. Keys are per TMS tenant: one per shipment and one per (hashed) customer phone.
 CREATE TABLE IF NOT EXISTS suppressions(skey TEXT PRIMARY KEY, at TEXT NOT NULL);
+-- Outbound messages for a real channel: one row per message, so a retry can never send it twice.
+CREATE TABLE IF NOT EXISTS outbox(
+  message_id INTEGER PRIMARY KEY, conv_id TEXT NOT NULL, purpose TEXT, status TEXT NOT NULL, attempts INTEGER DEFAULT 0,
+  provider_id TEXT, error TEXT, next_at TEXT, created_at TEXT, updated_at TEXT);
 -- Facts about this database itself (when it was created, whether an operator armed automation).
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);
 -- Cross-process leases: serialise work on one conversation / shipment without holding a database transaction.
@@ -77,14 +95,25 @@ CREATE TABLE IF NOT EXISTS locks(name TEXT PRIMARY KEY, owner TEXT NOT NULL, exp
 """
 
 # columns added after the first release: (table, column, definition)
-ADDED_COLUMNS = [("conversations", "delivered_at", "TEXT"), ("conversations", "delivery_checked_at", "TEXT"),
-                 ("conversations", "customer_hash", "TEXT"), ("conversations", "opt_out_ack_sent", "INTEGER DEFAULT 0"),
-                 ("ingest_events", "hook_event_id", "TEXT"), ("conversations", "ndr_key", "TEXT"), ("conversations", "ndr_ident", "TEXT"),
-                 ("ingest_events", "ndr_key", "TEXT"), ("ingest_events", "ndr_ident", "TEXT")]
+ADDED_COLUMNS = [
+    ("conversations", "delivered_at", "TEXT"),
+    ("conversations", "delivery_checked_at", "TEXT"),
+    ("conversations", "customer_hash", "TEXT"),
+    ("conversations", "opt_out_ack_sent", "INTEGER DEFAULT 0"),
+    ("ingest_events", "hook_event_id", "TEXT"),
+    ("conversations", "ndr_key", "TEXT"),
+    ("conversations", "ndr_ident", "TEXT"),
+    ("ingest_events", "ndr_key", "TEXT"),
+    ("ingest_events", "ndr_ident", "TEXT"),
+    ("conversations", "phone_enc", "TEXT"),
+    ("conversations", "voice_called_at", "TEXT"),
+]
 # Backstop for the lease in Agent.start: two ingestion workers can never both create a conversation for one NDR.
 # Created after the columns exist. Older rows have no ndr_key, so upgrading an existing database cannot violate it.
-INDEXES = ["CREATE UNIQUE INDEX IF NOT EXISTS ux_conv_ndr ON conversations(key_hash, ndr_key) WHERE ndr_key IS NOT NULL",
-           "CREATE INDEX IF NOT EXISTS ix_events_awb ON ingest_events(awb)"]
+INDEXES = [
+    "CREATE UNIQUE INDEX IF NOT EXISTS ux_conv_ndr ON conversations(key_hash, ndr_key) WHERE ndr_key IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS ix_events_awb ON ingest_events(awb)",
+]
 SERIAL_TABLES = ("messages", "timeline", "tool_runs", "escalations", "llm_usage")
 
 
@@ -127,8 +156,7 @@ JSON_COLS = {"entities", "pending", "shipment_ctx", "meta", "detail", "request",
 def _row(r) -> dict | None:
     if r is None:
         return None
-    d = {k: (int(v) if isinstance(v, Decimal) and v == int(v) else float(v) if isinstance(v, Decimal) else v)
-         for k, v in dict(r).items()}
+    d = {k: (int(v) if isinstance(v, Decimal) and v == int(v) else float(v) if isinstance(v, Decimal) else v) for k, v in dict(r).items()}
     for k in JSON_COLS & d.keys():
         if isinstance(d[k], str):
             try:
@@ -152,8 +180,10 @@ class Store:
         self._init_schema()
         self.x("INSERT OR IGNORE INTO meta(k,v) VALUES('created_at',?)", (now(),))
         # opt-outs recorded before the suppression list existed must keep holding
-        self.x("INSERT OR IGNORE INTO suppressions(skey,at) SELECT 'awb:' || key_hash || ':' || awb, COALESCE(updated_at,'') "
-               "FROM conversations WHERE opted_out=1 AND key_hash IS NOT NULL")
+        self.x(
+            "INSERT OR IGNORE INTO suppressions(skey,at) SELECT 'awb:' || key_hash || ':' || awb, COALESCE(updated_at,'') "
+            "FROM conversations WHERE opted_out=1 AND key_hash IS NOT NULL"
+        )
 
     def _init_schema(self) -> None:
         """Create missing tables, then apply additive, non-destructive upgrades. Safe to run on every start."""
@@ -184,6 +214,7 @@ class Store:
         if self.postgres:
             import psycopg  # only needed when DATABASE_URL points at PostgreSQL
             from psycopg.rows import dict_row
+
             return psycopg.connect(self.path, autocommit=True, row_factory=dict_row, connect_timeout=10)
         c = sqlite3.connect(self.path, timeout=30, isolation_level=None, check_same_thread=False)
         c.row_factory = sqlite3.Row
@@ -248,9 +279,13 @@ class Store:
     def lease_acquire(self, name: str, owner: str, ttl_s: float) -> bool:
         t = datetime.now(timezone.utc)
         self.x("INSERT OR IGNORE INTO locks(name,owner,expires_at) VALUES(?,'','')", (name,))
-        return self.x("UPDATE locks SET owner=?, expires_at=? WHERE name=? AND (expires_at<? OR owner=?)",
-                      (owner, (t + timedelta(seconds=ttl_s)).isoformat(timespec="milliseconds"), name,
-                       t.isoformat(timespec="milliseconds"), owner)) == 1
+        return (
+            self.x(
+                "UPDATE locks SET owner=?, expires_at=? WHERE name=? AND (expires_at<? OR owner=?)",
+                (owner, (t + timedelta(seconds=ttl_s)).isoformat(timespec="milliseconds"), name, t.isoformat(timespec="milliseconds"), owner),
+            )
+            == 1
+        )
 
     def lease_release(self, name: str, owner: str) -> None:
         self.x("DELETE FROM locks WHERE name=? AND owner=?", (name, owner))
@@ -294,13 +329,18 @@ class Store:
         t = now()
         for k in self.suppression_keys(kh, awb, ch):
             self.x("INSERT OR IGNORE INTO suppressions(skey,at) VALUES(?,?)", (k, t))
-        rows = self.q("SELECT id FROM conversations WHERE opted_out=0 AND (id=? OR (key_hash=? AND (awb=? OR customer_hash=?)))",
-                      (conv["id"], kh, awb, ch or "-"))
+        rows = self.q("SELECT id FROM conversations WHERE opted_out=0 AND (id=? OR (key_hash=? AND (awb=? OR customer_hash=?)))", (conv["id"], kh, awb, ch or "-"))
         changed = []
         for r in rows:
-            if self.x("UPDATE conversations SET opted_out=1, state='OPTED_OUT', pending='{}', reminder_due_at=NULL, "
-                      "handoff_due_at=NULL, outcome='opted_out', resolved_at=COALESCE(resolved_at,?), updated_at=? "
-                      "WHERE id=? AND opted_out=0", (t, t, r["id"])) == 1:
+            if (
+                self.x(
+                    "UPDATE conversations SET opted_out=1, state='OPTED_OUT', pending='{}', reminder_due_at=NULL, "
+                    "handoff_due_at=NULL, outcome='opted_out', resolved_at=COALESCE(resolved_at,?), updated_at=? "
+                    "WHERE id=? AND opted_out=0",
+                    (t, t, r["id"]),
+                )
+                == 1
+            ):
                 changed.append(r["id"])
         return changed
 
@@ -328,31 +368,33 @@ class Store:
             if k in f and not isinstance(f[k], str):
                 f[k] = json.dumps(f[k], ensure_ascii=False)
         # An opt-out is final: a slower request holding stale data must not revive the conversation.
-        guarded = {"state": "'OPTED_OUT'", "pending": "'{}'", "reminder_due_at": "NULL", "handoff_due_at": "NULL",
-                   "outcome": "outcome"} if not f.get("opted_out") else {}
+        guarded = {"state": "'OPTED_OUT'", "pending": "'{}'", "reminder_due_at": "NULL", "handoff_due_at": "NULL", "outcome": "outcome"} if not f.get("opted_out") else {}
         sets = ",".join(f"{k}=CASE WHEN opted_out=1 THEN {guarded[k]} ELSE ? END" if k in guarded else f"{k}=?" for k in f)
         self.x(f"UPDATE conversations SET {sets} WHERE id=?", (*f.values(), cid))
 
     def active_for(self, awb: str, khash: str) -> dict | None:
-        return self.one("SELECT * FROM conversations WHERE awb=? AND key_hash=? AND state NOT IN "
-                        "('RESOLVED','REFUSED','OPTED_OUT','CLOSED') ORDER BY created_at DESC LIMIT 1", (awb, khash))
+        return self.one(
+            "SELECT * FROM conversations WHERE awb=? AND key_hash=? AND state NOT IN ('RESOLVED','REFUSED','OPTED_OUT','CLOSED') ORDER BY created_at DESC LIMIT 1", (awb, khash)
+        )
 
     def api_key_for(self, conv: dict) -> str | None:
         return decrypt(conv["key_enc"]) if conv.get("key_enc") else None
 
     # ----------------------------------------------------------- messages & timeline
-    def add_message(self, cid: str, role: str, text: str, lang: str | None = None, client_msg_id: str | None = None,
-                    meta: dict | None = None) -> int:
-        return self.insert("INSERT INTO messages(conv_id,role,text,lang,client_msg_id,meta,at) VALUES(?,?,?,?,?,?,?)",
-                           (cid, role, text, lang, client_msg_id, json.dumps(meta or {}, ensure_ascii=False), now()))
+    def add_message(self, cid: str, role: str, text: str, lang: str | None = None, client_msg_id: str | None = None, meta: dict | None = None) -> int:
+        return self.insert(
+            "INSERT INTO messages(conv_id,role,text,lang,client_msg_id,meta,at) VALUES(?,?,?,?,?,?,?)",
+            (cid, role, text, lang, client_msg_id, json.dumps(meta or {}, ensure_ascii=False), now()),
+        )
 
     def add_outbound(self, cid: str, role: str, text: str, lang: str | None, *, block_owned: bool) -> int | None:
         """Store an outgoing message only if the conversation is still allowed to receive it. One statement, so a STOP
         or takeover committed by another request between our earlier checks and the send still blocks it."""
         owned = " AND human_owner IS NULL" if block_owned else ""
-        return self.insert("INSERT INTO messages(conv_id,role,text,lang,client_msg_id,meta,at) "
-                           "SELECT id,?,?,?,NULL,'{}',? FROM conversations WHERE id=? AND opted_out=0" + owned,
-                           (role, text, lang, now(), cid))
+        return self.insert(
+            "INSERT INTO messages(conv_id,role,text,lang,client_msg_id,meta,at) SELECT id,?,?,?,NULL,'{}',? FROM conversations WHERE id=? AND opted_out=0" + owned,
+            (role, text, lang, now(), cid),
+        )
 
     def messages(self, cid: str, after: int = 0) -> list[dict]:
         return self.q("SELECT id,role,text,lang,at FROM messages WHERE conv_id=? AND id>? ORDER BY id", (cid, after))
@@ -362,8 +404,7 @@ class Store:
 
     def event(self, cid: str | None, awb: str, kind: str, **detail) -> None:
         trace.emit(cid, kind, detail)
-        self.x("INSERT INTO timeline(conv_id,awb,at,kind,detail) VALUES(?,?,?,?,?)",
-               (cid, awb, now(), kind, json.dumps(detail, ensure_ascii=False, default=str)))
+        self.x("INSERT INTO timeline(conv_id,awb,at,kind,detail) VALUES(?,?,?,?,?)", (cid, awb, now(), kind, json.dumps(detail, ensure_ascii=False, default=str)))
 
     def timeline(self, awb: str | None = None, cid: str | None = None) -> list[dict]:
         if cid:
@@ -379,19 +420,24 @@ class Store:
 
     def create_tool_run(self, cid: str, awb: str, tool: str, action_key: str, idem_key: str | None, request: dict) -> dict:
         t = now()
-        self.x("INSERT OR IGNORE INTO tool_runs(conv_id,awb,tool,action_key,idem_key,request,status,attempts,created_at,updated_at) "
-               "VALUES(?,?,?,?,?,?,?,?,?,?)",
-               (cid, awb, tool, action_key, idem_key, json.dumps(request, ensure_ascii=False), "pending", 0, t, t))
+        self.x(
+            "INSERT OR IGNORE INTO tool_runs(conv_id,awb,tool,action_key,idem_key,request,status,attempts,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (cid, awb, tool, action_key, idem_key, json.dumps(request, ensure_ascii=False), "pending", 0, t, t),
+        )
         return self.tool_run(cid, action_key)
 
     def finish_tool_run(self, run_id: int, status: str, response: dict | None = None, error: str | None = None) -> None:
-        self.x("UPDATE tool_runs SET status=?, response=?, error=?, attempts=attempts+1, updated_at=? WHERE id=?",
-               (status, json.dumps(response, ensure_ascii=False) if response is not None else None, error, now(), run_id))
+        self.x(
+            "UPDATE tool_runs SET status=?, response=?, error=?, attempts=attempts+1, updated_at=? WHERE id=?",
+            (status, json.dumps(response, ensure_ascii=False) if response is not None else None, error, now(), run_id),
+        )
 
     # ----------------------------------------------------------- escalations / webhooks / llm
     def add_escalation(self, cid: str, awb: str, reason: str, blocking: bool, context: dict) -> int:
-        return self.insert("INSERT INTO escalations(conv_id,awb,reason,blocking,context,created_at) VALUES(?,?,?,?,?,?)",
-                      (cid, awb, reason, 1 if blocking else 0, json.dumps(context, ensure_ascii=False), now()))
+        return self.insert(
+            "INSERT INTO escalations(conv_id,awb,reason,blocking,context,created_at) VALUES(?,?,?,?,?,?)",
+            (cid, awb, reason, 1 if blocking else 0, json.dumps(context, ensure_ascii=False), now()),
+        )
 
     def escalations(self, cid: str | None = None, status: str | None = None) -> list[dict]:
         sql, args = "SELECT * FROM escalations WHERE 1=1", []
@@ -404,20 +450,20 @@ class Store:
         return self.q(sql + " ORDER BY id DESC", tuple(args))
 
     def close_escalations(self, cid: str, owner: str | None = None) -> None:
-        self.x("UPDATE escalations SET status='resolved', resolved_at=?, owner=COALESCE(?,owner) WHERE conv_id=? AND status!='resolved'",
-               (now(), owner, cid))
+        self.x("UPDATE escalations SET status='resolved', resolved_at=?, owner=COALESCE(?,owner) WHERE conv_id=? AND status!='resolved'", (now(), owner, cid))
 
     # ----------------------------------------------------------- ingest event lifecycle
     @staticmethod
     def _iso(offset_s: float = 0.0) -> str:
         return (datetime.now(timezone.utc) + timedelta(seconds=offset_s)).isoformat(timespec="milliseconds")
 
-    def event_receive(self, event_id: str, source: str, awb: str, key_enc: str | None = None,
-                      hook_event_id: str | None = None) -> dict:
+    def event_receive(self, event_id: str, source: str, awb: str, key_enc: str | None = None, hook_event_id: str | None = None) -> dict:
         """Durably record an event. Idempotent: a duplicate delivery returns the existing row untouched."""
         t = now()
-        self.x("INSERT OR IGNORE INTO ingest_events(event_id,source,awb,key_enc,status,attempts,received_at,updated_at,hook_event_id) "
-               "VALUES(?,?,?,?,'received',0,?,?,?)", (event_id, source, awb, key_enc, t, t, hook_event_id))
+        self.x(
+            "INSERT OR IGNORE INTO ingest_events(event_id,source,awb,key_enc,status,attempts,received_at,updated_at,hook_event_id) VALUES(?,?,?,?,'received',0,?,?,?)",
+            (event_id, source, awb, key_enc, t, t, hook_event_id),
+        )
         if hook_event_id:  # the NDR may have arrived by polling first: keep the webhook's id for audit
             self.x("UPDATE ingest_events SET hook_event_id=? WHERE event_id=? AND hook_event_id IS NULL", (hook_event_id, event_id))
         return self.event_get(event_id)
@@ -428,15 +474,13 @@ class Store:
         if ident and ndr_key:
             self.x("UPDATE ingest_events SET ndr_ident=? WHERE event_id=?", (json.dumps(ident, ensure_ascii=False), event_id))
         elif ident:
-            self.x("UPDATE ingest_events SET ndr_ident=? WHERE event_id=? AND ndr_ident IS NULL",
-                   (json.dumps(ident, ensure_ascii=False), event_id))
+            self.x("UPDATE ingest_events SET ndr_ident=? WHERE event_id=? AND ndr_ident IS NULL", (json.dumps(ident, ensure_ascii=False), event_id))
         if ndr_key:
             self.x("UPDATE ingest_events SET ndr_key=? WHERE event_id=?", (ndr_key, event_id))
 
     def event_reopen(self, event_id: str) -> bool:
         """A processed row whose id does not identify one NDR is processed again when a new delivery arrives."""
-        return self.x("UPDATE ingest_events SET status='received', attempts=0, next_attempt_at=NULL, updated_at=? "
-                      "WHERE event_id=? AND status='processed'", (now(), event_id)) == 1
+        return self.x("UPDATE ingest_events SET status='received', attempts=0, next_attempt_at=NULL, updated_at=? WHERE event_id=? AND status='processed'", (now(), event_id)) == 1
 
     def event_get(self, event_id: str) -> dict | None:
         return self.one("SELECT * FROM ingest_events WHERE event_id=?", (event_id,))
@@ -445,14 +489,21 @@ class Store:
         """Atomically move an event to 'processing'. Exactly one concurrent caller wins. A 'processing' event whose
         lock is older than stale_s belongs to a crashed worker and may be claimed again."""
         t = now()
-        return self.x(
-            "UPDATE ingest_events SET status='processing', attempts=attempts+1, locked_at=?, updated_at=? "
-            "WHERE event_id=? AND attempts<? AND ((status IN ('received','failed') AND (next_attempt_at IS NULL OR next_attempt_at<=?)) "
-            "OR (status='processing' AND locked_at<=?))", (t, t, event_id, max_attempts, t, self._iso(-stale_s))) == 1
+        return (
+            self.x(
+                "UPDATE ingest_events SET status='processing', attempts=attempts+1, locked_at=?, updated_at=? "
+                "WHERE event_id=? AND attempts<? AND ((status IN ('received','failed') AND (next_attempt_at IS NULL OR next_attempt_at<=?)) "
+                "OR (status='processing' AND locked_at<=?))",
+                (t, t, event_id, max_attempts, t, self._iso(-stale_s)),
+            )
+            == 1
+        )
 
     def event_done(self, event_id: str, conv_id: str | None) -> None:
-        self.x("UPDATE ingest_events SET status='processed', conv_id=?, last_error=NULL, locked_at=NULL, next_attempt_at=NULL, updated_at=? "
-               "WHERE event_id=?", (conv_id, now(), event_id))
+        self.x(
+            "UPDATE ingest_events SET status='processed', conv_id=?, last_error=NULL, locked_at=NULL, next_attempt_at=NULL, updated_at=? WHERE event_id=?",
+            (conv_id, now(), event_id),
+        )
 
     def event_fail(self, event_id: str, error: str, max_attempts: int, base_backoff_s: float = 30.0) -> str:
         ev = self.event_get(event_id)
@@ -461,32 +512,47 @@ class Store:
             self.event_dead(event_id, error)
             return "dead"
         wait = min(base_backoff_s * 2 ** max(attempts - 1, 0), 900.0)
-        self.x("UPDATE ingest_events SET status='failed', last_error=?, locked_at=NULL, next_attempt_at=?, updated_at=? WHERE event_id=?",
-               (error[:200], self._iso(wait), now(), event_id))
+        self.x(
+            "UPDATE ingest_events SET status='failed', last_error=?, locked_at=NULL, next_attempt_at=?, updated_at=? WHERE event_id=?",
+            (error[:200], self._iso(wait), now(), event_id),
+        )
         return "failed"
 
     def event_defer(self, event_id: str, error: str, wait_s: float = 300.0) -> None:
         """Park an event without consuming an attempt (e.g. no TMS credentials configured yet). It is never lost."""
-        self.x("UPDATE ingest_events SET status='failed', last_error=?, locked_at=NULL, next_attempt_at=?, updated_at=? "
-               "WHERE event_id=? AND status!='processed'", (error[:200], self._iso(wait_s), now(), event_id))
+        self.x(
+            "UPDATE ingest_events SET status='failed', last_error=?, locked_at=NULL, next_attempt_at=?, updated_at=? WHERE event_id=? AND status!='processed'",
+            (error[:200], self._iso(wait_s), now(), event_id),
+        )
 
     def event_dead(self, event_id: str, error: str) -> None:
-        self.x("UPDATE ingest_events SET status='dead', last_error=?, locked_at=NULL, next_attempt_at=NULL, updated_at=? WHERE event_id=?",
-               (error[:200], now(), event_id))
+        self.x("UPDATE ingest_events SET status='dead', last_error=?, locked_at=NULL, next_attempt_at=NULL, updated_at=? WHERE event_id=?", (error[:200], now(), event_id))
 
     def events_due(self, limit: int, max_attempts: int, stale_s: int) -> list[str]:
         """Events a worker should (re)try now. Also retires crashed 'processing' events that ran out of attempts."""
         t = now()
-        self.x("UPDATE ingest_events SET status='dead', last_error='crashed_during_processing', locked_at=NULL, updated_at=? "
-               "WHERE status='processing' AND locked_at<=? AND attempts>=?", (t, self._iso(-stale_s), max_attempts))
-        rows = self.q("SELECT event_id FROM ingest_events WHERE attempts<? AND ((status IN ('received','failed') AND "
-                      "(next_attempt_at IS NULL OR next_attempt_at<=?)) OR (status='processing' AND locked_at<=?)) "
-                      "ORDER BY received_at LIMIT ?", (max_attempts, t, self._iso(-stale_s), limit))
+        self.x(
+            "UPDATE ingest_events SET status='dead', last_error='crashed_during_processing', locked_at=NULL, updated_at=? "
+            "WHERE status='processing' AND locked_at<=? AND attempts>=?",
+            (t, self._iso(-stale_s), max_attempts),
+        )
+        rows = self.q(
+            "SELECT event_id FROM ingest_events WHERE attempts<? AND ((status IN ('received','failed') AND "
+            "(next_attempt_at IS NULL OR next_attempt_at<=?)) OR (status='processing' AND locked_at<=?)) "
+            "ORDER BY received_at LIMIT ?",
+            (max_attempts, t, self._iso(-stale_s), limit),
+        )
         return [r["event_id"] for r in rows]
 
     def event_reset(self, event_id: str) -> bool:
-        return self.x("UPDATE ingest_events SET status='received', attempts=0, last_error=NULL, next_attempt_at=NULL, locked_at=NULL, "
-                      "updated_at=? WHERE event_id=? AND status IN ('dead','failed')", (now(), event_id)) == 1
+        return (
+            self.x(
+                "UPDATE ingest_events SET status='received', attempts=0, last_error=NULL, next_attempt_at=NULL, locked_at=NULL, "
+                "updated_at=? WHERE event_id=? AND status IN ('dead','failed')",
+                (now(), event_id),
+            )
+            == 1
+        )
 
     def events(self, status: str | None = None, limit: int = 100) -> list[dict]:
         sql, args = "SELECT event_id,hook_event_id,ndr_key,source,awb,status,attempts,last_error,conv_id,next_attempt_at,received_at,updated_at FROM ingest_events", ()

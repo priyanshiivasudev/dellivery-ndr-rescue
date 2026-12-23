@@ -1,15 +1,21 @@
 """Address checks that need no outside data. Serviceability comes only from the TMS pincode API; the city/pincode table
 is a hint used to ask the customer to double-check, never to reject."""
+
 from __future__ import annotations
 
 import re
 
 from .nlu import CITY_PIN_PREFIXES, pincode_city_mismatch
 
-_GENERIC = (r"(?:temple|mandir|masjid|mosque|church|school|college|market|bazaar|bazar|hospital|bank|atm|shop|store|park|"
-            r"bus ?stop|bus ?stand|station|petrol ?pump|water ?tank|मंदिर|मस्जिद|स्कूल|बाज़ार|बाजार|अस्पताल|दुकान|பள்ளி|கோவில்|கடை|சந்தை)")
-VAGUE_LANDMARK = re.compile(rf"^\s*(?:(?:near(?:by)?|opposite|opp\.?|behind|next to|beside|the|a|one)\s+)*{_GENERIC}"
-                            r"(?:\s+(?:ke paas|ke pass|के पास|அருகில்))?\s*[.!]?\s*$", re.I)
+_GENERIC = (
+    r"(?:temple|mandir|masjid|mosque|church|school|college|market|bazaar|bazar|hospital|bank|atm|shop|store|park|"
+    r"bus ?stop|bus ?stand|station|petrol ?pump|water ?tank|मंदिर|मस्जिद|स्कूल|बाज़ार|बाजार|अस्पताल|दुकान|பள்ளி|கோவில்|கடை|சந்தை)"
+)
+VAGUE_LANDMARK = re.compile(
+    rf"^\s*(?:(?:near(?:by)?|opposite|opp\.?|behind|next to|beside|the|a|one)\s+)*{_GENERIC}"
+    r"(?:\s+(?:ke paas|ke pass|के पास|அருகில்))?\s*[.!]?\s*$",
+    re.I,
+)
 
 
 def normalize(value: str) -> str:

@@ -1,4 +1,5 @@
 """Address checks, escalation context, analytics honesty and the channel helpers."""
+
 import datetime as dt
 import hashlib
 import hmac
@@ -50,8 +51,7 @@ def test_vague_landmark_is_asked_once_when_the_courier_needs_one(tmp_path):
     assert "Which one" in say("near temple")
     assert "confirm" in say("near Ganesh temple on station road").lower()
     say("yes")
-    assert c.fake.ship["DLVT0001"]["address"]["landmark"].lower().startswith("near ganesh") or \
-        "ganesh" in c.fake.ship["DLVT0001"]["address"]["landmark"].lower()
+    assert c.fake.ship["DLVT0001"]["address"]["landmark"].lower().startswith("near ganesh") or "ganesh" in c.fake.ship["DLVT0001"]["address"]["landmark"].lower()
     proposed = [e for e in c.app.state.store.timeline(cid=cid) if e["kind"] == "address_proposed"]
     assert proposed and proposed[0]["detail"]["confidence"]["pincode"] == "on_file"
     assert "Ganesh" not in str(proposed)  # confidence labels only, no address text
@@ -114,9 +114,21 @@ def test_whatsapp_signature_parsing_status_and_window():
     good = "sha256=" + hmac.new(b"secret", body, hashlib.sha256).hexdigest()
     assert channels.valid_signature("secret", body, good)
     assert not channels.valid_signature("secret", body + b" ", good) and not channels.valid_signature("", body, good)
-    payload = {"entry": [{"changes": [{"value": {"messages": [{"id": "m1", "from": "91x", "type": "text", "text": {"body": "STOP"}},
-                                                             {"id": "m2", "type": "image"}],
-                                                "statuses": [{"id": "o1", "status": "read"}]}}]}, "junk"]}
+    payload = {
+        "entry": [
+            {
+                "changes": [
+                    {
+                        "value": {
+                            "messages": [{"id": "m1", "from": "91x", "type": "text", "text": {"body": "STOP"}}, {"id": "m2", "type": "image"}],
+                            "statuses": [{"id": "o1", "status": "read"}],
+                        }
+                    }
+                ]
+            },
+            "junk",
+        ]
+    }
     inbound, statuses = channels.parse_webhook(payload)
     assert [m["message_id"] for m in inbound] == ["m1"] and statuses == [{"provider_message_id": "o1", "status": "read"}]
     assert channels.advance_status("read", "delivered") == "read" and channels.advance_status("sent", "failed") == "failed"
@@ -130,6 +142,7 @@ def test_trace_lines_keep_their_correlation_id_and_carry_no_customer_text(world,
     import logging
     from app.pii import mask_text
     from app.trace import trace_id
+
     with caplog.at_level(logging.INFO, logger="trace"):
         cid, _ = world.start(1)
         world.say(cid, "kal subah mere ghar Rosewood pe", "haan")

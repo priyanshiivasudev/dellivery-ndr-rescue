@@ -14,8 +14,9 @@ def test_correct_secret_is_accepted(tmp_path):
     assert c.app.state.store.q("SELECT id FROM conversations WHERE awb='DLVT0001'")
 
 
-@pytest.mark.parametrize("headers", [{"x-webhook-secret": "wrong-secret-wrong-secret"}, {"x-webhook-secret": ""}, {"x-webhook-secret": SECRET + "x"},
-                                     {"authorization": f"Bearer {SECRET}"}, {}])
+@pytest.mark.parametrize(
+    "headers", [{"x-webhook-secret": "wrong-secret-wrong-secret"}, {"x-webhook-secret": ""}, {"x-webhook-secret": SECRET + "x"}, {"authorization": f"Bearer {SECRET}"}, {}]
+)
 def test_wrong_or_missing_header_is_rejected_and_nothing_is_stored(tmp_path, headers):
     c = build_client(tmp_path, app_env="production", webhook_secret=SECRET, secret_key="x" * 32)
     r = c.post("/api/webhooks/tms", json=BODY, headers=headers)
@@ -41,6 +42,7 @@ def test_development_without_secret_is_open_only_because_env_says_so(tmp_path):
 def test_secret_comparison_is_constant_time():
     import inspect
     from app import api
+
     assert "hmac.compare_digest" in inspect.getsource(api.create_app)
 
 

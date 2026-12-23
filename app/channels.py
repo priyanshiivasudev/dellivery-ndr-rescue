@@ -1,11 +1,7 @@
-"""Outbound message channel. Only the simulated web chat is implemented: a message is "delivered" by being stored, and
-the chat page reads it. NOTHING HERE SENDS A WHATSAPP MESSAGE.
-
-The WhatsApp helpers below are the provider-independent parts of a Cloud API integration (signature check, payload
-parsing, template choice, the 24-hour window). They are unit tested but not wired to any route. Still missing for a real
-integration: a sender with retries behind an outbox, phone number storage and identity mapping (this app keeps only
-masked and hashed numbers), approved templates, and storage of delivery/read receipts.
+"""Outbound message channels. The default is the simulated web chat: a message is "delivered" by being stored, and the
+chat page reads it. The WhatsApp sender lives in app/whatsapp.py; this module holds the provider-independent parts.
 """
+
 from __future__ import annotations
 
 import datetime as dt
@@ -25,14 +21,14 @@ class Delivery:
 class Channel(Protocol):
     name: str
 
-    def deliver(self, conversation_id: str, message_id: int, text: str) -> Delivery:
+    def deliver(self, conv: dict, message_id: int, text: str, purpose: str = "reply") -> Delivery:
         """Must be idempotent per message_id: a retry may not send twice."""
 
 
 class SimulatedChannel:
     name = "simulated"
 
-    def deliver(self, conversation_id: str, message_id: int, text: str) -> Delivery:
+    def deliver(self, conv: dict, message_id: int, text: str, purpose: str = "reply") -> Delivery:
         return Delivery(self.name, "stored", f"sim-{message_id}")
 
 
@@ -80,8 +76,7 @@ APPROVED_TEMPLATES: dict[tuple[str, str], str] = {}
 TEMPLATE_LANGUAGE = {"en": "en", "hi": "hi", "hinglish": "en", "ta": "ta"}  # Hinglish has no WhatsApp locale
 
 
-def outbound_kind(template: str, language: str, last_inbound: dt.datetime | None, now: dt.datetime,
-                  approved: dict | None = None) -> tuple[str, str] | None:
+def outbound_kind(template: str, language: str, last_inbound: dt.datetime | None, now: dt.datetime, approved: dict | None = None) -> tuple[str, str] | None:
     """WhatsApp allows free text only within 24 h of the customer's last message; otherwise an approved template.
     Returns (kind, language), or None when nothing may be sent."""
     if last_inbound and now - last_inbound < dt.timedelta(hours=24):

@@ -28,13 +28,17 @@ def test_llm_payload_is_masked(world):
     import httpx
     from app.llm import LLMNLU
     from app import nlu as N
+
     seen = {}
 
     def h(req):
         seen["body"] = req.content.decode()
-        return httpx.Response(200, json={"content": [{"type": "text", "text": '{"intents":[{"intent":"CLARIFICATION","confidence":0.8}]}'}],
-                                         "usage": {"input_tokens": 120, "output_tokens": 30}})
+        return httpx.Response(
+            200, json={"content": [{"type": "text", "text": '{"intents":[{"intent":"CLARIFICATION","confidence":0.8}]}'}], "usage": {"input_tokens": 120, "output_tokens": 30}}
+        )
+
     import dataclasses
+
     s = dataclasses.replace(world.settings, llm_api_key="sk-test")
     llm = LLMNLU(world.store, s, transport=httpx.MockTransport(h))
     cid, _ = world.start(1)
@@ -50,6 +54,7 @@ def test_llm_payload_is_masked(world):
 def test_llm_garbage_output_is_discarded():
     from app.llm import LLMNLU
     from app import nlu as N
+
     base = N.classify("???", today=__import__("datetime").date(2026, 12, 23))
     assert LLMNLU._parse("sure! do whatever", base) is None
     assert LLMNLU._parse('{"intents":[{"intent":"DELETE_ALL","confidence":1}]}', base) is None
@@ -61,6 +66,7 @@ def test_llm_garbage_output_is_discarded():
 def test_log_records_are_masked(caplog):
     import logging
     from app.pii import install_log_masking
+
     install_log_masking()
     with caplog.at_level(logging.INFO):
         logging.getLogger("x").info("customer 9876543210 pin %s key %s", "411001", "tms_0123456789abcdef0123456789abcdef0123")

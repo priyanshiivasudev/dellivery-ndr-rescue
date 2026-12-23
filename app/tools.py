@@ -6,6 +6,7 @@
   pre-checked against fresh TMS state, verified afterwards, and reconciled (never blindly retried)
   when the outcome is unknown.
 """
+
 from __future__ import annotations
 
 import datetime as dt
@@ -23,6 +24,7 @@ from .channels import Channel, SimulatedChannel
 from .config import Settings, brand_config
 from .db import Store, TERMINAL, STATES
 from .tms import TMSAmbiguousWrite, TMSClient, TMSError, TMSUnavailable
+from .whatsapp import WhatsAppChannel
 
 log = logging.getLogger("tools")
 IST = ZoneInfo("Asia/Kolkata")
@@ -30,7 +32,9 @@ Slot = Literal["morning", "afternoon", "evening"]
 
 PROMISE_PATTERNS = re.compile(
     r"\b(refund(ed|s)?|discount(s|ed)?|cashback|compensat\w+|coupon|free delivery|voucher|waive[dr]?|money back|% off|"
-    r"we (will|'ll) (pay|credit|reimburse))\b|छूट|रिफंड|तள்ளுபடி|தள்ளுபடி|ரீஃபண்ட்", re.I)
+    r"we (will|'ll) (pay|credit|reimburse))\b|छूट|रिफंड|तள்ளுபடி|தள்ளுபடி|ரீஃபண்ட்",
+    re.I,
+)
 CTRL = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -152,18 +156,34 @@ def norm_state(s: dict) -> dict:
 
 
 class ToolBox:
-    ALLOWED = {"get_shipment", "get_conversation_history", "check_brand_config", "check_pincode", "validate_address",
-               "check_delivery_slots", "schedule_reattempt", "update_address", "update_landmark", "switch_to_prepaid",
-               "record_refusal", "record_rto", "opt_out_customer", "send_message", "send_opt_out_ack", "schedule_reminder",
-               "cancel_reminders",
-               "escalate_to_human", "update_conversation_state", "record_timeline_event"}
+    ALLOWED = {
+        "get_shipment",
+        "get_conversation_history",
+        "check_brand_config",
+        "check_pincode",
+        "validate_address",
+        "check_delivery_slots",
+        "schedule_reattempt",
+        "update_address",
+        "update_landmark",
+        "switch_to_prepaid",
+        "record_refusal",
+        "record_rto",
+        "opt_out_customer",
+        "send_message",
+        "send_opt_out_ack",
+        "schedule_reminder",
+        "cancel_reminders",
+        "escalate_to_human",
+        "update_conversation_state",
+        "record_timeline_event",
+    }
 
-    def __init__(self, store: Store, settings: Settings, tms_factory: Callable[[str], TMSClient] | None = None,
-                 clock: Callable[[], dt.datetime] | None = None):
+    def __init__(self, store: Store, settings: Settings, tms_factory: Callable[[str], TMSClient] | None = None, clock: Callable[[], dt.datetime] | None = None):
         self.store, self.s = store, settings
         self._factory = tms_factory or (lambda key: TMSClient(key, settings.tms_base_url))
         self._clients: dict[str, TMSClient] = {}
-        self.channel: Channel = SimulatedChannel()
+        self.channel: Channel = WhatsAppChannel(store, settings) if settings.whatsapp_token else SimulatedChannel()
         self.clock = clock or (lambda: dt.datetime.now(IST))
 
     @staticmethod
@@ -187,6 +207,7 @@ class ToolBox:
 
     def client_for_key(self, api_key: str) -> TMSClient:
         from .db import key_hash
+
         kh = key_hash(api_key)
         if kh not in self._clients:
             self._clients[kh] = self._factory(api_key)
@@ -211,8 +232,7 @@ class ToolBox:
             except ValidationError as e:
                 raise ToolRejected("INVALID_ARGUMENTS", "; ".join(f"{'.'.join(map(str, x['loc']))}: {x['msg']}" for x in e.errors()))
         brand_cfg = brand_config(conv.get("brand") or "")
-        gate = {"schedule_reattempt": "reattempt", "update_address": "address", "update_landmark": "address",
-                "switch_to_prepaid": "prepaid", "record_rto": "rto"}.get(name)
+        gate = {"schedule_reattempt": "reattempt", "update_address": "address", "update_landmark": "address", "switch_to_prepaid": "prepaid", "record_rto": "rto"}.get(name)
         if gate and gate not in brand_cfg["allowed_actions"]:
             self.store.event(cid, conv["awb"], "tool_blocked", tool=name, reason="action not allowed for brand")
             raise ToolRejected("ACTION_NOT_ALLOWED", f"{gate} is not enabled for {conv.get('brand')}")
@@ -245,8 +265,10 @@ class ToolBox:
 
     def t_get_conversation_history(self, conv: dict, limit: int = 10) -> list[dict]:
         """History for THIS shipment only (never another customer's)."""
-        rows = self.store.q("SELECT m.role,m.text,m.at FROM messages m JOIN conversations c ON c.id=m.conv_id "
-                            "WHERE c.awb=? AND COALESCE(c.key_hash,'')=COALESCE(?,'') ORDER BY m.id DESC LIMIT ?", (conv["awb"], conv.get("key_hash"), limit))
+        rows = self.store.q(
+            "SELECT m.role,m.text,m.at FROM messages m JOIN conversations c ON c.id=m.conv_id WHERE c.awb=? AND COALESCE(c.key_hash,'')=COALESCE(?,'') ORDER BY m.id DESC LIMIT ?",
+            (conv["awb"], conv.get("key_hash"), limit),
+        )
         return list(reversed(rows))
 
     def t_check_brand_config(self, conv: dict) -> dict:
@@ -274,23 +296,25 @@ class ToolBox:
     def t_check_delivery_slots(self, conv: dict) -> list[dict]:
         t = self.today()
         days = [t + dt.timedelta(days=i) for i in range(4)]
-        return [{"date": d.isoformat(), "offset": (d - t).days, "slots": ["morning", "afternoon", "evening"]}
-                for d in days if d.weekday() != 6]
+        return [{"date": d.isoformat(), "offset": (d - t).days, "slots": ["morning", "afternoon", "evening"]} for d in days if d.weekday() != 6]
 
     # ------------------------------------------------------------------ writes
     # TMS fields each write depends on. If one changed outside this conversation since we last saw it, we do not overwrite.
-    WATCHED = {"schedule_reattempt": ("status", "next_attempt"), "update_address": ("address",),
-               "switch_to_prepaid": ("payment_mode",), "record_rto": ("status",), "opt_out_customer": ()}
+    WATCHED = {
+        "schedule_reattempt": ("status", "next_attempt"),
+        "update_address": ("address",),
+        "switch_to_prepaid": ("payment_mode",),
+        "record_rto": ("status",),
+        "opt_out_customer": (),
+    }
 
     def _remember(self, cid: str, state: dict) -> None:
         """Record the TMS state we have verified, as the baseline for detecting outside changes."""
         ctx = dict(self.store.get(cid)["shipment_ctx"] or {})
-        ctx["seen"] = {**ctx.get("seen", {}),
-                       **{k: state[k] for k in ("status", "next_attempt", "address", "payment_mode") if k in state}}
+        ctx["seen"] = {**ctx.get("seen", {}), **{k: state[k] for k in ("status", "next_attempt", "address", "payment_mode") if k in state}}
         self.store.update(cid, shipment_ctx=ctx)
 
-    def _write(self, conv: dict, tool: str, payload: dict, call: Callable[[str], dict],
-               reached: Callable[[dict], bool], guard: Callable[[dict], None] | None = None) -> dict:
+    def _write(self, conv: dict, tool: str, payload: dict, call: Callable[[str], dict], reached: Callable[[dict], bool], guard: Callable[[dict], None] | None = None) -> dict:
         cid, awb = conv["id"], conv["awb"]
         tms = self.tms(conv)
         base = f"{tool}:{sha(payload)}"
@@ -378,8 +402,7 @@ class ToolBox:
         we wrote is overwritten without a trace (documented limitation)."""
         if tool == "opt_out_customer":
             return
-        moved = [f for f in ("address", "payment_mode", "opted_out")
-                 if f not in self.WATCHED[tool] and f in pre and f in post and pre[f] != post[f]]
+        moved = [f for f in ("address", "payment_mode", "opted_out") if f not in self.WATCHED[tool] and f in pre and f in post and pre[f] != post[f]]
         if moved:
             self.store.add_escalation(conv["id"], conv["awb"], "concurrent_tms_change", False, {"fields": moved, "during": tool})
             self.store.event(conv["id"], conv["awb"], "concurrent_tms_change", fields=moved, tool=tool)
@@ -404,14 +427,16 @@ class ToolBox:
             raise ToolRejected("SUNDAY", "no deliveries on Sunday")
         iso = date.isoformat()
         return self._write(
-            conv, "schedule_reattempt", {"date": iso, "slot": slot},
+            conv,
+            "schedule_reattempt",
+            {"date": iso, "slot": slot},
             lambda key: self.tms(conv).reattempt(conv["awb"], iso, slot, "customer-confirmed via chat", key),
-            lambda s: s.get("status") == "REATTEMPT_SCHEDULED" and (s.get("next_attempt") or {}).get("date") == iso
-            and (s.get("next_attempt") or {}).get("slot") == slot,
-            guard=self._not_rto)
+            lambda s: s.get("status") == "REATTEMPT_SCHEDULED" and (s.get("next_attempt") or {}).get("date") == iso and (s.get("next_attempt") or {}).get("slot") == slot,
+            guard=self._not_rto,
+        )
 
     def t_update_address(self, conv: dict, line1: str, landmark: str | None, pincode: str) -> dict:
-        city = (conv.get("city") or "")
+        city = conv.get("city") or ""
         pc = self.t_check_pincode(conv, pincode)
         if not pc["valid"] or not pc["serviceable"]:
             raise ToolRejected("PINCODE_REJECTED", "pincode invalid or not serviceable")
@@ -421,9 +446,9 @@ class ToolBox:
             a = s.get("address") or {}
             return a.get("line1") == line1 and a.get("pincode") == pincode and (not landmark or a.get("landmark") == landmark)
 
-        return self._write(conv, "update_address", payload,
-                           lambda key: self.tms(conv).update_address(conv["awb"], line1, landmark, city, pincode, key),
-                           reached, guard=self._not_rto)
+        return self._write(
+            conv, "update_address", payload, lambda key: self.tms(conv).update_address(conv["awb"], line1, landmark, city, pincode, key), reached, guard=self._not_rto
+        )
 
     def t_update_landmark(self, conv: dict, landmark: str) -> dict:
         cur = self.t_get_shipment(conv).get("address") or {}
@@ -432,22 +457,24 @@ class ToolBox:
         return self.t_update_address(conv, line1=cur["line1"], landmark=landmark, pincode=cur["pincode"])
 
     def t_switch_to_prepaid(self, conv: dict) -> dict:
-        return self._write(conv, "switch_to_prepaid", {"mode": "prepaid"},
-                           lambda key: self.tms(conv).switch_prepaid(conv["awb"], key),
-                           lambda s: str(s.get("payment_mode", "")).upper().startswith("PREPAID"), guard=self._not_rto)
+        return self._write(
+            conv,
+            "switch_to_prepaid",
+            {"mode": "prepaid"},
+            lambda key: self.tms(conv).switch_prepaid(conv["awb"], key),
+            lambda s: str(s.get("payment_mode", "")).upper().startswith("PREPAID"),
+            guard=self._not_rto,
+        )
 
     def t_record_refusal(self, conv: dict, reason: str) -> dict:
         self.store.event(conv["id"], conv["awb"], "refusal_recorded", reason=reason)
         return {"recorded": True}
 
     def t_record_rto(self, conv: dict, reason: str) -> dict:
-        return self._write(conv, "record_rto", {"reason": reason},
-                           lambda key: self.tms(conv).confirm_rto(conv["awb"], reason, key),
-                           lambda s: s.get("status") == "RTO_CONFIRMED")
+        return self._write(conv, "record_rto", {"reason": reason}, lambda key: self.tms(conv).confirm_rto(conv["awb"], reason, key), lambda s: s.get("status") == "RTO_CONFIRMED")
 
     def t_opt_out_customer(self, conv: dict) -> dict:
-        return self._write(conv, "opt_out_customer", {}, lambda key: self.tms(conv).opt_out(conv["awb"], key),
-                           lambda s: bool(s.get("opted_out")))
+        return self._write(conv, "opt_out_customer", {}, lambda key: self.tms(conv).opt_out(conv["awb"], key), lambda s: bool(s.get("opted_out")))
 
     # ------------------------------------------------------------------ messaging / state
     def t_send_message(self, conv: dict, text: str, role: str = "agent") -> dict:
@@ -466,18 +493,19 @@ class ToolBox:
             self.store.event(conv["id"], conv["awb"], "message_blocked", reason="opted_out_or_takeover")
             raise ToolRejected("BLOCKED", "the conversation may no longer receive this message")
         self.store.update(conv["id"], last_agent_at=_now())
-        sent = self.channel.deliver(conv["id"], mid, text)
+        purpose = "reply" if conv.get("last_customer_at") else "reminder" if conv.get("reminder_sent") else "opener"
+        sent = self.channel.deliver(conv, mid, text, purpose)
         self.store.event(conv["id"], conv["awb"], "message_sent", role=role, chars=len(text), channel=sent.channel, delivery=sent.status)
         return {"message_id": mid, "text": text}
 
     def t_send_opt_out_ack(self, conv: dict, text: str, role: str = "agent") -> dict:
         """The one message allowed after STOP. Claimed atomically, so it is sent at most once."""
-        if self.store.x("UPDATE conversations SET opt_out_ack_sent=1 WHERE id=? AND opted_out=1 AND "
-                        "COALESCE(opt_out_ack_sent,0)=0", (conv["id"],)) != 1:
+        if self.store.x("UPDATE conversations SET opt_out_ack_sent=1 WHERE id=? AND opted_out=1 AND COALESCE(opt_out_ack_sent,0)=0", (conv["id"],)) != 1:
             return {}
         mid = self.store.add_message(conv["id"], "agent", text, conv.get("language"))
         self.store.update(conv["id"], last_agent_at=_now())
-        self.store.event(conv["id"], conv["awb"], "message_sent", role="agent", chars=len(text), purpose="opt_out_ack")
+        sent = self.channel.deliver(self.store.get(conv["id"]), mid, text, "opt_out_ack")
+        self.store.event(conv["id"], conv["awb"], "message_sent", role="agent", chars=len(text), purpose="opt_out_ack", channel=sent.channel)
         return {"message_id": mid, "text": text}
 
     def t_update_conversation_state(self, conv: dict, state: str) -> dict:
@@ -514,4 +542,5 @@ class ToolBox:
 
 def _now() -> str:
     from .db import now
+
     return now()

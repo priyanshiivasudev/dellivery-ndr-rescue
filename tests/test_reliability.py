@@ -1,4 +1,5 @@
 """Regression tests for failure paths where a wrong assumption would mean a wrong write or a wrong contact."""
+
 import httpx
 import pytest
 
@@ -11,9 +12,14 @@ from conftest import ndr
 
 
 def client(handler, retries=2):
-    return TMSClient("k", "http://f", transport=httpx.MockTransport(handler), sleep=lambda x: None,
-                     limiter=RateLimiter(max_calls=10**9, sleep=lambda x: None, clock=iter(range(0, 10**7, 100)).__next__),
-                     max_retries=retries)
+    return TMSClient(
+        "k",
+        "http://f",
+        transport=httpx.MockTransport(handler),
+        sleep=lambda x: None,
+        limiter=RateLimiter(max_calls=10**9, sleep=lambda x: None, clock=iter(range(0, 10**7, 100)).__next__),
+        max_retries=retries,
+    )
 
 
 @pytest.mark.parametrize("response", [httpx.Response(200, text="<html>"), httpx.Response(200, json={}), httpx.Response(200, json=[])])
@@ -80,6 +86,7 @@ def test_a_crash_mid_write_is_handed_to_the_desk_not_re_executed(world, via):
 
 def test_closing_a_case_keeps_an_unknown_write_in_the_urgent_queue(world):
     from app.opsview import conversation_list
+
     cid, _ = world.start(1)
     run = world.store.create_tool_run(cid, "DLVT0001", "schedule_reattempt", "k#0", "i", {})
     world.store.finish_tool_run(run["id"], "unknown")

@@ -1,4 +1,5 @@
 """A fresh or reset database must not resume automated contact."""
+
 import dataclasses
 
 from app.config import get_settings

@@ -21,9 +21,9 @@ def test_state_survives_a_restart_and_reinit_does_not_destroy_data(tmp_path):
     c2 = build_client(tmp_path, fake=fake)
     st = c2.app.state.store
     conv = st.get(cid)
-    assert conv["outcome"] == "opted_out" and conv["opted_out"] == 1 and conv["key_enc"]            # opt-out survives
-    assert st.event_get("hook:e7")["status"] == "processed"                                         # event state survives
-    assert any(r["status"] in ("success", "noop") for r in st.tool_runs(cid))                       # idempotency records survive
+    assert conv["outcome"] == "opted_out" and conv["opted_out"] == 1 and conv["key_enc"]  # opt-out survives
+    assert st.event_get("hook:e7")["status"] == "processed"  # event state survives
+    assert any(r["status"] in ("success", "noop") for r in st.tool_runs(cid))  # idempotency records survive
     assert c2.post("/api/webhooks/tms", json={"event_id": "e7", "data": {"awb": "DLVT0002"}}).json()["status"] == "duplicate_ignored"
     assert c2.post(f"/api/eval/conversations/{cid}/messages", json={"text": "haan"}).json()["messages"] == []  # still opted out
     assert len(fake.write_log) == writes + 1  # only the STOP sync (opt-out), no second reschedule
@@ -74,6 +74,7 @@ def test_opt_outs_from_an_older_database_are_backfilled(tmp_path):
 def test_render_blueprint_plan_and_disk_are_consistent():
     """Render rejects a disk on the free plan, and a paid pilot without one loses its data: the two must agree."""
     from pathlib import Path
+
     root = Path(__file__).resolve().parent.parent
     y = (root / "render.yaml").read_text()
     plan = next(l.split(":", 1)[1].strip() for l in y.splitlines() if l.strip().startswith("plan:"))

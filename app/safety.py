@@ -10,6 +10,7 @@ not held. The TMS keeps each shipment's opt-out, and it is checked before contac
 
 AUTOMATION = guarded (default in production) | on (no arming needed; default in development) | off (cannot be armed)
 """
+
 from __future__ import annotations
 
 from .config import Settings
@@ -21,8 +22,13 @@ HELD = "held_recovery_mode"
 def automation_state(store: Store, s: Settings) -> dict:
     armed = store.meta_get("automation_armed")
     allowed = s.automation == "on" or (s.automation == "guarded" and bool(armed))
-    return {"mode": s.automation, "allowed": allowed, "armed": armed, "database_created_at": store.meta_get("created_at"),
-            "held_events": store.one("SELECT COUNT(*) AS n FROM ingest_events WHERE last_error=?", (HELD,))["n"]}
+    return {
+        "mode": s.automation,
+        "allowed": allowed,
+        "armed": armed,
+        "database_created_at": store.meta_get("created_at"),
+        "held_events": store.one("SELECT COUNT(*) AS n FROM ingest_events WHERE last_error=?", (HELD,))["n"],
+    }
 
 
 def automation_allowed(store: Store, s: Settings) -> bool:
@@ -32,8 +38,7 @@ def automation_allowed(store: Store, s: Settings) -> bool:
 def arm(store: Store, user: str) -> int:
     """Returns how many held events were released for processing."""
     store.meta_set("automation_armed", f"{store.now()} by {user}"[:120])
-    return store.x("UPDATE ingest_events SET status='received', last_error=NULL, next_attempt_at=NULL, updated_at=? "
-                   "WHERE last_error=? AND status='failed'", (store.now(), HELD))
+    return store.x("UPDATE ingest_events SET status='received', last_error=NULL, next_attempt_at=NULL, updated_at=? WHERE last_error=? AND status='failed'", (store.now(), HELD))
 
 
 def disarm(store: Store) -> None:

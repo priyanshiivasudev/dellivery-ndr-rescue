@@ -3,6 +3,7 @@
 Rules: phone numbers, e-mails, pincodes, AWBs and long digit runs are always masked. Names and address
 fragments that we know from the shipment context are masked too, so nothing identifying leaves the process.
 """
+
 from __future__ import annotations
 
 import logging

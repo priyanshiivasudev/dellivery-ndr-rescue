@@ -1,4 +1,5 @@
 """Refusal and confirmation: the two readings that can lead to an irreversible write."""
+
 import datetime as dt
 
 import pytest
@@ -13,20 +14,48 @@ def names(text):
     return N.classify(text, today=TODAY, state="AWAITING_CONFIRMATION").names
 
 
-@pytest.mark.parametrize("text", [
-    "I don't want this parcel.", "I don't need it anymore.", "Please cancel it.", "I refuse to accept it.", "Don't send it again.",
-    "I have changed my mind.", "I no longer want the order.", "No, I don't want the parcel at all.",
-    "मुझे पार्सल नहीं चाहिए।", "अब इसकी जरूरत नहीं है।", "इसे वापस भेज दीजिए।", "मुझे यह ऑर्डर नहीं चाहिए।",
-    "Mujhe parcel nahi chahiye.", "Ab order nahi lena.", "Isko wapas bhej do.", "Maine order cancel kar diya hai.", "Mujhe ab delivery nahi chahiye.",
-    "எனக்கு இந்த பார்சல் வேண்டாம்.", "இந்த ஆர்டர் வேண்டாம்.", "இதை திருப்பி அனுப்புங்கள்."])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "I don't want this parcel.",
+        "I don't need it anymore.",
+        "Please cancel it.",
+        "I refuse to accept it.",
+        "Don't send it again.",
+        "I have changed my mind.",
+        "I no longer want the order.",
+        "No, I don't want the parcel at all.",
+        "मुझे पार्सल नहीं चाहिए।",
+        "अब इसकी जरूरत नहीं है।",
+        "इसे वापस भेज दीजिए।",
+        "मुझे यह ऑर्डर नहीं चाहिए।",
+        "Mujhe parcel nahi chahiye.",
+        "Ab order nahi lena.",
+        "Isko wapas bhej do.",
+        "Maine order cancel kar diya hai.",
+        "Mujhe ab delivery nahi chahiye.",
+        "எனக்கு இந்த பார்சல் வேண்டாம்.",
+        "இந்த ஆர்டர் வேண்டாம்.",
+        "இதை திருப்பி அனுப்புங்கள்.",
+    ],
+)
 def test_refusals(text):
     assert "REFUSAL" in names(text) and "STOP" not in names(text) and "CONFIRMATION" not in names(text)
 
 
-@pytest.mark.parametrize("text", [
-    "I don't want delivery today; deliver tomorrow.", "I don't want to cancel the order.", "I don't want to pay online; I will pay cash.",
-    "No, not tomorrow. Deliver on Friday.", "आज नहीं चाहिए, कल भेजिए", "aaj nahi chahiye, kal bhejo", "இன்று வேண்டாம், நாளை வாருங்கள்",
-    "UPI se nahi, cash dunga"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "I don't want delivery today; deliver tomorrow.",
+        "I don't want to cancel the order.",
+        "I don't want to pay online; I will pay cash.",
+        "No, not tomorrow. Deliver on Friday.",
+        "आज नहीं चाहिए, कल भेजिए",
+        "aaj nahi chahiye, kal bhejo",
+        "இன்று வேண்டாம், நாளை வாருங்கள்",
+        "UPI se nahi, cash dunga",
+    ],
+)
 def test_negative_words_that_are_not_refusals(text):
     assert not names(text) & {"REFUSAL", "NOT_ORDERED", "UNCLEAR_REFUSAL", "SWITCH_TO_PREPAID"}
 
@@ -41,9 +70,30 @@ def test_explicit_confirmations(text):
     assert "CONFIRMATION" in names(text)
 
 
-@pytest.mark.parametrize("text", ["Okay.", "Fine.", "Hmm.", "Maybe.", "Dekhte hain.", "சரி.", "ठीक है", "is that correct", "yes but wait",
-                                  "why do you need me to confirm", "please confirm the charges first", "हाँ लेकिन रुकिए", "haan? nahi",
-                                  "No.", "Not tomorrow.", "Nahi, abhi nahi.", "नहीं, अभी नहीं।", "வேண்டாம்.", "yes but not now"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Okay.",
+        "Fine.",
+        "Hmm.",
+        "Maybe.",
+        "Dekhte hain.",
+        "சரி.",
+        "ठीक है",
+        "is that correct",
+        "yes but wait",
+        "why do you need me to confirm",
+        "please confirm the charges first",
+        "हाँ लेकिन रुकिए",
+        "haan? nahi",
+        "No.",
+        "Not tomorrow.",
+        "Nahi, abhi nahi.",
+        "नहीं, अभी नहीं।",
+        "வேண்டாம்.",
+        "yes but not now",
+    ],
+)
 def test_not_consent(text):
     assert "CONFIRMATION" not in names(text) and "REFUSAL" not in names(text)
 
@@ -140,6 +190,7 @@ def test_the_desk_cannot_retry_something_the_customer_never_confirmed(world):
 
 def test_a_model_cannot_supply_consent():
     from app.llm import LLMNLU
+
     base = N.classify("okay", today=TODAY)
     out = LLMNLU._parse('{"intents":[{"intent":"CONFIRMATION","confidence":0.99}]}', base)
     assert not out.has("CONFIRMATION")

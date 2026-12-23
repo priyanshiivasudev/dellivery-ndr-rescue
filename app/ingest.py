@@ -11,6 +11,7 @@ single atomic UPDATE, so concurrent duplicate deliveries run the agent at most o
 is idempotent per (awb, TMS key), so a retry after a half-finished attempt never creates a second conversation or a second
 opening message. Events are stored with the awb only (never customer data); a custom TMS key is stored encrypted.
 """
+
 from __future__ import annotations
 
 import logging
@@ -56,8 +57,7 @@ class EventProcessor:
                 return row["event_id"]
         return eid
 
-    def submit(self, event_id: str, source: str, awb: str, api_key: str | None = None, hook_event_id: str | None = None,
-               record: dict | None = None) -> dict:
+    def submit(self, event_id: str, source: str, awb: str, api_key: str | None = None, hook_event_id: str | None = None, record: dict | None = None) -> dict:
         ev = self.store.event_receive(event_id, source, awb, encrypt(api_key) if api_key else None, hook_event_id)
         self.store.event_identity(event_id, ident=identity(record))
         if ev["status"] == "processed" and not identity(record) and not event_id.startswith("hook:"):
@@ -97,8 +97,7 @@ class EventProcessor:
             log.exception("event %s: unexpected error", event_id)
             return self._failed(event_id, f"unexpected:{type(e).__name__}")
         conv = self.store.get(cid)
-        self.store.event_identity(event_id, ndr_key=conv.get("ndr_key") or (f"ndr:{conv['ndr_id']}" if conv.get("ndr_id") else None),
-                                  ident=conv.get("ndr_ident"))
+        self.store.event_identity(event_id, ndr_key=conv.get("ndr_key") or (f"ndr:{conv['ndr_id']}" if conv.get("ndr_id") else None), ident=conv.get("ndr_ident"))
         self.store.event_done(event_id, cid)
         trace.emit(cid, "event_processed", {"source": ev["source"], "status": "processed"})
         return "processed"

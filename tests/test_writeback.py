@@ -1,4 +1,5 @@
 """TMS write-back under repeats, outside changes, lost responses, and concurrency."""
+
 import datetime as dt
 import threading
 
@@ -44,6 +45,7 @@ def test_outside_change_is_not_overwritten_and_can_be_retried_by_the_desk(world)
     assert conv["state"] == "ESCALATED" and conv["pending"]["action"] == "reattempt"
     assert any("EXTERNAL_CHANGE" in (r["error"] or "") for r in world.store.tool_runs(cid))
     from app.opsview import metrics
+
     assert metrics(world.store)["recovery_actions_attempted"] == 0  # the guard stopped it before anything was sent
     world.agent.ops_retry_pending(cid, "meena")  # the operator has seen the TMS and decides to apply it
     assert next_attempt(world) == {"date": day(world, 1), "slot": "morning"}
@@ -126,6 +128,7 @@ def test_two_app_instances_on_one_database_do_not_double_act(world):
     """Separate Agent objects share no in-process locks, like two worker processes: only the database protects them."""
     from app.db import Store
     from app.engine import Agent
+
     store2 = Store(world.store.path)
     tools2 = world.make_tools()
     tools2.store = store2

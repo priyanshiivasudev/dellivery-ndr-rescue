@@ -1,4 +1,5 @@
 """Event ingestion lifecycle: received -> processing -> processed | failed (backoff) | dead; duplicates, crashes, credentials."""
+
 import threading
 
 import httpx

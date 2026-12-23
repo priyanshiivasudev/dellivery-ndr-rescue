@@ -74,7 +74,7 @@ async function api(path,opt={}){const h={'content-type':'application/json'};if(l
   const r=await fetch(path,{...opt,headers:h});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.detail||r.status);return j}
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const ago=t=>{if(!t)return'';const m=(Date.now()-new Date(t))/60000;return m<1?'now':m<60?Math.round(m)+'m':m<1440?Math.round(m/60)+'h':Math.round(m/1440)+'d'};
-async function loadStatus(){try{const s=await api('/api/ops/status'),a=s.automation;const parts=['Simulated chat channel: no WhatsApp message is sent. Figures are demo data, not customer rescues.'];
+async function loadStatus(){try{const s=await api('/api/ops/status'),a=s.automation;const parts=[s.channel==='simulated'?'Simulated chat channel: no WhatsApp message is sent. Figures are demo data, not customer rescues.':'WhatsApp sending is configured (allowlisted numbers only unless configured otherwise).'];
   if(s.storage_ephemeral)parts.push('Ephemeral storage: conversations, opt-outs and event history are lost on restart.');
   if(!a.allowed)parts.push('Automation is held: webhook and poll NDRs are stored ('+a.held_events+' held) but nobody is contacted.'+(a.mode==='guarded'?' <button onclick="arm()">Arm automation</button>':''));
   $('banner').innerHTML=parts.join(' ')}catch(e){$('banner').textContent=''}}

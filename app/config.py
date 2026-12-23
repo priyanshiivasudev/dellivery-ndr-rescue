@@ -1,4 +1,5 @@
 """Runtime configuration. Everything comes from environment variables; secrets never get logged."""
+
 from __future__ import annotations
 
 import json
@@ -57,6 +58,19 @@ class Settings:
     automation: str = "on"  # guarded | on | off: see app/safety.py
     storage_ephemeral: bool = False  # the database does not survive a restart (shown in the console)
     llm_price_known: bool = True  # False: no price configured, so AI cost is reported as unavailable, never as zero
+    # real phone channels: all off unless configured (app/whatsapp.py, app/voice.py, app/outreach.py)
+    whatsapp_token: str | None = None
+    whatsapp_phone_id: str | None = None
+    whatsapp_app_secret: str | None = None
+    whatsapp_verify_token: str | None = None
+    whatsapp_templates: tuple = ()  # approved by the provider, as "name:language"
+    twilio_sid: str | None = None
+    twilio_token: str | None = None
+    twilio_from: str | None = None
+    public_base_url: str | None = None
+    outreach_allowlist: frozenset = frozenset()  # last 10 digits
+    outreach_allow_all: bool = False
+    geocoder: str = "off"  # off | indiapost | nominatim (app/geocode.py)
     high_value_inr: float = 2000.0  # COD amount from which an escalation is raised in priority
 
     @property
@@ -121,11 +135,22 @@ def get_settings() -> Settings:
         max_body_bytes=_int("MAX_BODY_BYTES", 65536),
         event_max_attempts=_int("EVENT_MAX_ATTEMPTS", 5),
         event_stale_s=_int("EVENT_STALE_SECONDS", 300),
-        automation=(os.getenv("AUTOMATION") or ("on" if (os.getenv("APP_ENV") or "production").strip().lower() == "development"
-                                                else "guarded")).strip().lower(),
+        automation=(os.getenv("AUTOMATION") or ("on" if (os.getenv("APP_ENV") or "production").strip().lower() == "development" else "guarded")).strip().lower(),
         storage_ephemeral=_bool("STORAGE_EPHEMERAL", not os.getenv("DATABASE_URL")),
         llm_price_known=bool(os.getenv("LLM_PRICE_IN_USD_PER_MTOK") and os.getenv("LLM_PRICE_OUT_USD_PER_MTOK")),
         high_value_inr=float(os.getenv("HIGH_VALUE_INR", "2000")),
+        whatsapp_token=os.getenv("WHATSAPP_TOKEN") or None,
+        whatsapp_phone_id=os.getenv("WHATSAPP_PHONE_NUMBER_ID") or None,
+        whatsapp_app_secret=os.getenv("WHATSAPP_APP_SECRET") or None,
+        whatsapp_verify_token=os.getenv("WHATSAPP_VERIFY_TOKEN") or None,
+        whatsapp_templates=tuple(t.strip() for t in os.getenv("WHATSAPP_APPROVED_TEMPLATES", "").split(",") if ":" in t),
+        twilio_sid=os.getenv("TWILIO_ACCOUNT_SID") or None,
+        twilio_token=os.getenv("TWILIO_AUTH_TOKEN") or None,
+        twilio_from=os.getenv("TWILIO_FROM_NUMBER") or None,
+        public_base_url=(os.getenv("PUBLIC_BASE_URL") or "").rstrip("/") or None,
+        outreach_allowlist=frozenset(d[-10:] for d in ("".join(c for c in n if c.isdigit()) for n in os.getenv("OUTREACH_ALLOWLIST", "").split(",")) if len(d) >= 10),
+        outreach_allow_all=_bool("OUTREACH_ALLOW_ALL", False),
+        geocoder=(os.getenv("GEOCODER") or "off").strip().lower(),
     )
 
 
@@ -144,6 +169,18 @@ def validate_settings(s: Settings) -> list[str]:
     (errors if prod else warnings).extend(f"brand config: {p}" for p in brand_config_errors())
     if s.app_env not in ("production", "development"):
         errors.append("APP_ENV must be 'production' or 'development'")
+    whatsapp = (s.whatsapp_token, s.whatsapp_phone_id, s.whatsapp_app_secret, s.whatsapp_verify_token)
+    if any(whatsapp) and not all(whatsapp):
+        errors.append("WhatsApp needs WHATSAPP_TOKEN, WHATSAPP_PHONE_NUMBER_ID, WHATSAPP_APP_SECRET and WHATSAPP_VERIFY_TOKEN together")
+    voice = (s.twilio_sid, s.twilio_token, s.twilio_from, s.public_base_url)
+    if any(voice[:3]) and not all(voice):
+        errors.append("voice calls need TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM_NUMBER and PUBLIC_BASE_URL together")
+    if s.public_base_url and not s.public_base_url.startswith("https://"):
+        errors.append("PUBLIC_BASE_URL must be an https:// URL")
+    if (s.whatsapp_token or s.twilio_sid) and not (s.outreach_allowlist or s.outreach_allow_all):
+        warnings.append("a phone channel is configured but OUTREACH_ALLOWLIST is empty: no number will be contacted")
+    if s.geocoder not in ("off", "indiapost", "nominatim"):
+        errors.append("GEOCODER must be 'off', 'indiapost' or 'nominatim'")
     if s.automation not in ("guarded", "on", "off"):
         errors.append("AUTOMATION must be 'guarded', 'on' or 'off'")
     if s.llm_provider not in ("anthropic", "openai"):
@@ -157,8 +194,7 @@ def validate_settings(s: Settings) -> list[str]:
         warnings.append("LLM provider settings are present but no LLM_API_KEY: the rule-based NLU will be used")
     if prod:
         if s.secret_key in INSECURE_SECRETS or len(s.secret_key) < 16:
-            errors.append("SECRET_KEY must be set to a random value of at least 16 characters in production "
-                          "(it encrypts stored TMS API keys)")
+            errors.append("SECRET_KEY must be set to a random value of at least 16 characters in production (it encrypts stored TMS API keys)")
         if not any(r == "admin" for r in s.ops_tokens.values()):
             errors.append("OPS_ADMIN_TOKEN must be set in production (the ops console and API must not be open)")
         if any(len(t) < 16 for t in s.ops_tokens):

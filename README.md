@@ -21,8 +21,8 @@ cp .env.example .env                       # APP_ENV=development is already set 
 set -a; . ./.env; set +a
 .venv/bin/uvicorn app.api:get_app --factory --port 8000
 # console: http://localhost:8000/console   (open while no OPS_*_TOKEN is set, development only)
-.venv/bin/pytest -q                                              # 388 tests, no network, no keys
-.venv/bin/ruff check .                                           # correctness lint (CI runs both, plus PostgreSQL and a Docker smoke test)
+.venv/bin/pytest -q                                              # 409 tests, no network, no keys
+.venv/bin/ruff check . && .venv/bin/ruff format --check .         # lint and formatting (CI also runs PostgreSQL and a Docker smoke test)
 TEST_DATABASE_URL=postgresql://... .venv/bin/pytest -q          # same suite on PostgreSQL (one SQLite-only test is skipped)
 .venv/bin/python eval/run_eval.py --pack pilot_pack              # deterministic 300-chat eval (unzip the pilot pack first)
 .venv/bin/python eval/run_scenarios.py --set holdout_v2          # scenarios + labelled utterances, with confusion matrices
@@ -44,11 +44,24 @@ LLM_MODEL=openai/gpt-oss-20b         # ask the provider's /models endpoint what 
 ## Implemented vs simulated
 | | Status |
 |---|---|
-| Customer channel | **Simulated**: a web chat stands in for WhatsApp. No WhatsApp message is ever sent |
-| WhatsApp | Building blocks only (`app/channels.py`): signature check, webhook parsing, receipt ordering, template/24-hour rule. Unit tested, **not wired**. Missing: sender with an outbox and retries, phone storage and identity mapping (only masked/hashed numbers are kept), approved templates, receipt storage |
+| Customer channel | **Simulated by default**: a web chat stands in for WhatsApp |
+| WhatsApp | Cloud API sender, outbox, signed inbound webhook (`app/whatsapp.py`). **Off unless configured; never run against Meta** (mock provider only) |
+| Voice call | One call to a customer who ignored the opener and the reminder (`app/voice.py`, Twilio). **Off unless configured; never run against Twilio** |
+| Geocoded address check | `GEOCODER=indiapost` or `nominatim` (`app/geocode.py`), off by default; each got one live test lookup |
+| Pincode serviceability | Real: the TMS pincode API, before any address write |
+| Hindi and Tamil script replies | Real: replies use Devanagari or Tamil script when the customer does |
 | TMS | Real client for the sandbox; tests use an in-process fake |
 | LLM | Optional real provider; rules work without it |
 | Rescues and savings | A rescue needs `DELIVERED` from the TMS (the sandbox never reports it, so it stays 0); savings are estimates from an assumed freight cost |
+
+## Phone channels and geocoding (all optional, all off by default)
+**Who can be reached.** The sandbox's phone numbers are made up and may belong to real people, so a number is used, or even stored (encrypted), only if it is in `OUTREACH_ALLOWLIST` (or `OUTREACH_ALLOW_ALL=true`). Evaluation-hook chats never leave the web chat.
+
+**WhatsApp:** set `WHATSAPP_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_APP_SECRET`, `WHATSAPP_VERIFY_TOKEN` (all four), point Meta's webhook at `/api/webhooks/whatsapp`, and list templates Meta has approved in `WHATSAPP_APPROVED_TEMPLATES=ndr_opener:en,ndr_reminder:en,...` (body parameters: first name, brand, item). Outside the 24-hour window without an approved template nothing is sent and the case is flagged. The API has no idempotency key: a send with an unknown outcome is never repeated; only 429 and connection failures are retried. Free text the desk must see is in the console as before.
+
+**Voice:** `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER`, `PUBLIC_BASE_URL`. One call per conversation, 9:00-21:00 IST, in the customer's language (Hinglish is spoken from the Hindi text). The call asks them to reply on chat; no key press changes a shipment; 9 is STOP (signature-verified). Calls cost money and automated calling in India is regulated (TRAI/DND): check both before enabling.
+
+**Geocoder:** `indiapost` sends only the pincode. `nominatim` **sends the customer's address to a public third party** and is limited to one request a second. Either can only add a "please double-check" line; a failed lookup says nothing.
 
 ## Startup safety guard (`app/safety.py`)
 A new or wiped database no longer knows what was already sent, so **webhook, poll and bulk ingest are held until an admin arms automation** (console button, or `POST /api/ops/safety/arm {"acknowledge": true}`). Held events are stored, not dropped, and are released on arming. The permission is stored in the same database, so losing the data loses the permission. `AUTOMATION=guarded` (production default) | `on` (development default; also for a trusted persistent database) | `off` (cannot be armed). Upgrading an existing deployment also starts held: arm it once.
@@ -181,9 +194,9 @@ A refusal never becomes an RTO without the customer's explicit yes, and a brand 
 * **Webhook.** It requires `X-Webhook-Secret`. The sandbox docs only register a URL, so the sandbox's own webhooks may be rejected; no real TMS delivery has been observed. Use polling if it cannot send the header.
 * **Encryption design.** The TMS key is Fernet-encrypted with a key derived from `SECRET_KEY`: protects a copied database, not a compromised service. Message text and first name are stored in clear for the desk.
 * **Conversation ids are bearer links**: there is no customer login; a real WhatsApp channel would replace this.
-* **Rescue evidence** needs a delivered signal the sandbox does not provide. The web chat stands in for WhatsApp Business (no templates / 24-hour window).
-* **Address checks** are pincode validity and serviceability (from the TMS only), a city/pincode hint for about 20 cities, incomplete-line and vague-landmark questions, and a confidence label per part. There is no geocoding and the city on the shipment is not changed.
-* **Bonus status:** pincode serviceability and Hindi/Tamil script replies are done; outbound voice is not.
-* **Not verified:** a Render deployment of this version, the GitHub Actions workflow (not yet run on GitHub), and the live LLM from a deployed instance.
+* **Rescue evidence** needs a delivered signal the sandbox does not provide. The default web chat stands in for WhatsApp Business; the WhatsApp sender has not met the real API, and delivery receipts are stored but not shown in the console.
+* **Address checks** are pincode validity and serviceability (from the TMS only), a city/pincode hint for about 20 cities, incomplete-line and vague-landmark questions, and a confidence label per part. The optional geocoder compares pincode and city only; the city on the shipment is not changed.
+* **Bonus status:** pincode serviceability and Hindi/Tamil script replies are done. The outbound voice call is written and tested with a mock, but has never placed a real call.
+* **Not verified:** a Render deployment of this version, and the live LLM from a deployed instance.
 
 Docs: [`docs/discovery.md`](docs/discovery.md).

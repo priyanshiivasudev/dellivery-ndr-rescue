@@ -1,4 +1,5 @@
 """Operational behaviour: funnel metrics, reminders, STOP, takeover, resume reconciliation, refusal handling."""
+
 import json
 
 import pytest

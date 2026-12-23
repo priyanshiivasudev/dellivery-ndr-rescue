@@ -8,6 +8,7 @@ Safety properties
   after backend validation and an explicit customer confirmation.
 * Customer text is untrusted data: the system prompt says so and injection phrases are flagged by the rule layer.
 """
+
 from __future__ import annotations
 
 import json
@@ -48,8 +49,7 @@ class LLMNLU:
 
     def _request(self, user: str) -> tuple[dict, dict]:
         if self.s.llm_provider == "openai":  # OpenAI-compatible chat completions (most free tiers)
-            body = {"model": self.s.llm_model, "max_tokens": 400, "temperature": 0,
-                    "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]}
+            body = {"model": self.s.llm_model, "max_tokens": 400, "temperature": 0, "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]}
             if "gpt-oss" in self.s.llm_model:  # reasoning models otherwise spend the whole budget thinking and return no content
                 body["reasoning_effort"] = "low"
             return body, {"authorization": f"Bearer {self.s.llm_api_key}", "content-type": "application/json"}
@@ -132,8 +132,7 @@ class LLMNLU:
                 intents.append((name, float(conf) * 0.9))  # discount model confidence vs. deterministic rules
         if not intents:
             return None
-        out = N.NLU(text=base.text, language=base.language, lang_conf=base.lang_conf, intents=intents,
-                    entities=dict(base.entities), source="llm")
+        out = N.NLU(text=base.text, language=base.language, lang_conf=base.lang_conf, intents=intents, entities=dict(base.entities), source="llm")
         lang = obj.get("language")
         if lang in ("en", "hinglish", "hi", "ta") and base.lang_conf < 0.6:
             out.language = lang

@@ -23,6 +23,7 @@ def test_reschedule_requires_confirmation_then_writes_exactly_once(world):
 
 def test_lost_write_response_does_not_double_book():
     from conftest import FakeTMS as F  # noqa
+
     # every write is applied but its response is lost (500); the client must retry with the SAME idempotency key
     from app.config import get_settings
     from app.db import Store
@@ -30,6 +31,7 @@ def test_lost_write_response_does_not_double_book():
     from app.tms import RateLimiter, TMSClient
     from app.tools import ToolBox
     import tempfile
+
     fake = FakeTMS([ndr(1)], lose_response_rate=1.0)
     # allow replays through: first response lost, replay (same key) succeeds
     original = fake.handle
@@ -38,6 +40,7 @@ def test_lost_write_response_does_not_double_book():
     def handle(req):
         resp = original(req)
         return resp
+
     fake.lose_response_rate = 0.0
     real_route = fake._route
 
@@ -46,12 +49,13 @@ def test_lost_write_response_does_not_double_book():
         if method == "POST" and resp.status_code == 200 and idem not in state["lost"]:
             state["lost"].add(idem)
             import httpx
+
             return httpx.Response(504, json={"error": {"code": "TIMEOUT", "message": "lost"}})
         return resp
+
     fake._route = route
     store = Store(tempfile.mktemp())
-    tools = ToolBox(store, get_settings(), lambda k: TMSClient(k, "http://f", transport=fake.transport(), sleep=lambda x: None,
-                                                               limiter=RateLimiter(max_calls=10**9)))
+    tools = ToolBox(store, get_settings(), lambda k: TMSClient(k, "http://f", transport=fake.transport(), sleep=lambda x: None, limiter=RateLimiter(max_calls=10**9)))
     agent = Agent(store, tools, get_settings())
     cid, _ = agent.start("DLVT0001", "k")
     agent.handle(cid, "kal subah")
@@ -63,7 +67,7 @@ def test_lost_write_response_does_not_double_book():
 
 def test_existing_state_is_reconciled_not_rewritten(world):
     cid, _ = world.start(1)
-    d = (world.tools.today() + dt.timedelta(days=1))
+    d = world.tools.today() + dt.timedelta(days=1)
     if d.weekday() == 6:
         pytest.skip("tomorrow is a Sunday")
     # someone already scheduled the same slot in the TMS: no second write
@@ -144,6 +148,7 @@ def test_stop_in_every_language(world):
     for i, word in enumerate(["STOP", "stop", "Stop messaging me", "stop bhejna band karo", "unsubscribe"]):
         w = FakeTMS([ndr(1)])
         from app.engine import Agent
+
         agent = Agent(world.store, world.make_tools(w), world.settings)
         cid, _ = agent.start("DLVT0001", f"k{i}")
         assert len(agent.handle(cid, word)) == 1 and w.ship["DLVT0001"]["opted_out"], word
@@ -248,6 +253,7 @@ def test_repeated_misunderstanding_escalates(world):
 
 def test_brand_config_can_disable_an_action(world, tmp_path, monkeypatch):
     import json
+
     p = tmp_path / "b.json"
     p.write_text(json.dumps({"brands": {"Plum": {"allowed_actions": ["reattempt", "address", "rto"]}}}))
     monkeypatch.setenv("BRAND_CONFIG_PATH", str(p))
@@ -259,6 +265,7 @@ def test_brand_config_can_disable_an_action(world, tmp_path, monkeypatch):
 
 def test_brand_tone_and_language_whitelist(world, tmp_path, monkeypatch):
     import json
+
     p = tmp_path / "b.json"
     p.write_text(json.dumps({"brands": {"Plum": {"tone": "formal", "languages": ["en"]}}}))
     monkeypatch.setenv("BRAND_CONFIG_PATH", str(p))
@@ -294,6 +301,7 @@ def test_state_survives_restart(world):
     cid, _ = world.start(1)
     world.say(cid, "kal subah")
     from app.engine import Agent
+
     fresh = Agent(world.store, world.make_tools(), world.settings)  # new process, same database
     fresh.handle(cid, "haan sahi hai")
     assert world.fake.ship["DLVT0001"]["status"] == "REATTEMPT_SCHEDULED"
@@ -313,8 +321,17 @@ def test_timeline_records_every_step(world):
     cid, _ = world.start(1)
     world.say(cid, "kal subah", "haan")
     kinds = [e["kind"] for e in world.store.timeline(awb="DLVT0001")]
-    for k in ("conversation_started", "message_sent", "message_received", "intent_classified", "state_changed", "tool_called",
-              "tool_result", "tms_write_verified", "reminder_scheduled"):
+    for k in (
+        "conversation_started",
+        "message_sent",
+        "message_received",
+        "intent_classified",
+        "state_changed",
+        "tool_called",
+        "tool_result",
+        "tms_write_verified",
+        "reminder_scheduled",
+    ):
         assert k in kinds, k
     run = world.store.tool_runs(cid)[0]
     assert run["status"] == "success" and run["idem_key"]

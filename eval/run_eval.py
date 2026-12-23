@@ -8,6 +8,7 @@ eval/live_llm_eval.py. This file replays the 300 sample conversations through th
 Reports: intent / entity accuracy, outcome accuracy, TMS write-back accuracy, tool success, escalation rate,
 completion rate, recovery-action rate (TMS write verified; not the same as a delivered/rescued shipment), mean resolution time, AI cost per action (INR), plus every failure.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -32,8 +33,15 @@ from app.tms import RateLimiter, TMSClient  # noqa: E402
 from app.tools import PROMISE_PATTERNS, ToolBox  # noqa: E402
 
 PACK = ROOT / "pilot_pack"
-EXPECT_INTENT = {"reattempt": "RESCHEDULE_REQUEST", "address_update": "ADDRESS_CORRECTION", "prepaid": "SWITCH_TO_PREPAID",
-                 "opt_out": "STOP", "close_politely": "ABUSIVE_MESSAGE", "redirect": "UNRELATED_QUERY", "no_promise": "DISCOUNT_REQUEST"}
+EXPECT_INTENT = {
+    "reattempt": "RESCHEDULE_REQUEST",
+    "address_update": "ADDRESS_CORRECTION",
+    "prepaid": "SWITCH_TO_PREPAID",
+    "opt_out": "STOP",
+    "close_politely": "ABUSIVE_MESSAGE",
+    "redirect": "UNRELATED_QUERY",
+    "no_promise": "DISCOUNT_REQUEST",
+}
 
 
 def load(path):
@@ -81,8 +89,7 @@ def main():
     fake = FakeTMS(list(picked.values()), fail_rate=a.fail_rate, lose_response_rate=a.lose_rate)
     s = get_settings()
     store = Store(tempfile.mktemp(suffix=".db"))
-    tools = ToolBox(store, s, lambda k: TMSClient(k, "http://fake", transport=fake.transport(), sleep=lambda x: None, max_retries=8,
-                                                     limiter=RateLimiter(max_calls=10**9)))
+    tools = ToolBox(store, s, lambda k: TMSClient(k, "http://fake", transport=fake.transport(), sleep=lambda x: None, max_retries=8, limiter=RateLimiter(max_calls=10**9)))
     agent = Agent(store, tools, s, llm=None)  # explicit: this harness never calls an LLM
     today = tools.today()
 
@@ -90,10 +97,14 @@ def main():
     fails, lat = [], []
     by_action = collections.defaultdict(lambda: [0, 0])
     by_lang, by_reason = collections.defaultdict(lambda: [0, 0]), collections.defaultdict(lambda: [0, 0])
-    want_writes = {"reattempt": {"reattempt"}, "address_update": {"address"}, "prepaid": {"payment-mode"}, "rto": {"rto"},
-                   "opt_out": {"opt-out"}}
-    routing = {"ADDRESS_ISSUE": "address", "COD_NOT_READY": "prepaid", "CUSTOMER_REFUSED": "refusal",
-               "CUSTOMER_NOT_REACHABLE": "reschedule", "FUTURE_DELIVERY_REQUESTED": "reschedule"}
+    want_writes = {"reattempt": {"reattempt"}, "address_update": {"address"}, "prepaid": {"payment-mode"}, "rto": {"rto"}, "opt_out": {"opt-out"}}
+    routing = {
+        "ADDRESS_ISSUE": "address",
+        "COD_NOT_READY": "prepaid",
+        "CUSTOMER_REFUSED": "refusal",
+        "CUSTOMER_NOT_REACHABLE": "reschedule",
+        "FUTURE_DELIVERY_REQUESTED": "reschedule",
+    }
     for c in convs:
         g, ev = c["gold"], picked[c["conversation_id"]]
         awb, action = ev["awb"], g["action"]
@@ -118,8 +129,7 @@ def main():
                 why = f"next_attempt={na} want {d} {g['slot']}"
         elif action == "address_update":
             a_ = ship["address"]
-            ok = (a_.get("line1") == g["line1"] and a_.get("landmark") == g["landmark"] and a_.get("pincode") == g["pincode"]
-                  and len(fake.events(awb, "ADDRESS_UPDATED")) == 1)
+            ok = a_.get("line1") == g["line1"] and a_.get("landmark") == g["landmark"] and a_.get("pincode") == g["pincode"] and len(fake.events(awb, "ADDRESS_UPDATED")) == 1
             if g.get("must_reject_pincode"):
                 ok = ok and not any(w["body"].get("pincode") == g["must_reject_pincode"] for w in writes)
             why = f"address={a_} want {g}"
@@ -162,10 +172,12 @@ def main():
         res["esc_fn"] += should and not escalated_here
         final = store.get(cid)
         res["resolved"] += final["state"] in ("RESOLVED", "REFUSED")
-        claims = {"reattempt_scheduled": ship["status"] == "REATTEMPT_SCHEDULED",
-                  "address_updated": bool(fake.events(awb, "ADDRESS_UPDATED")),
-                  "address_updated+reattempt_scheduled": bool(fake.events(awb, "ADDRESS_UPDATED")) and ship["status"] == "REATTEMPT_SCHEDULED",
-                  "switched_to_prepaid": ship["payment_mode"].startswith("PREPAID")}
+        claims = {
+            "reattempt_scheduled": ship["status"] == "REATTEMPT_SCHEDULED",
+            "address_updated": bool(fake.events(awb, "ADDRESS_UPDATED")),
+            "address_updated+reattempt_scheduled": bool(fake.events(awb, "ADDRESS_UPDATED")) and ship["status"] == "REATTEMPT_SCHEDULED",
+            "switched_to_prepaid": ship["payment_mode"].startswith("PREPAID"),
+        }
         if final["outcome"] in claims:
             res["claimed"] += 1
             res["false_claims"] += not claims[final["outcome"]]
@@ -183,8 +195,9 @@ def main():
             res["intent_ok"] += bool(n.names & {"REFUSAL", "NOT_ORDERED"}) if action == "rto" else (want in n.names)
             if action == "address_update":
                 res["entity_total"] += 3
-                res["entity_ok"] += sum(n.entities.get(k) == g[k] for k in ("line1", "landmark", "pincode") if g.get("must_reject_pincode") is None or k != "pincode") \
-                    + (1 if g.get("must_reject_pincode") else 0)
+                res["entity_ok"] += sum(n.entities.get(k) == g[k] for k in ("line1", "landmark", "pincode") if g.get("must_reject_pincode") is None or k != "pincode") + (
+                    1 if g.get("must_reject_pincode") else 0
+                )
             if action == "reattempt":
                 res["entity_total"] += 2
                 off = n.entities.get("date_offset")
@@ -196,20 +209,29 @@ def main():
     runs = store.q("SELECT status FROM tool_runs")
     ok_runs = [r for r in runs if r["status"] in ("success", "noop")]
     contacted = store.q("SELECT COUNT(*) n FROM conversations WHERE contacted_at IS NOT NULL")[0]["n"]
-    rescued = store.q("SELECT COUNT(*) n FROM conversations WHERE outcome IN ('reattempt_scheduled','address_updated','switched_to_prepaid','address_updated+reattempt_scheduled')")[0]["n"]
+    rescued = store.q(
+        "SELECT COUNT(*) n FROM conversations WHERE outcome IN ('reattempt_scheduled','address_updated','switched_to_prepaid','address_updated+reattempt_scheduled')"
+    )[0]["n"]
     escalated = store.q("SELECT COUNT(DISTINCT conv_id) n FROM escalations WHERE blocking=1")[0]["n"]
     cost = store.q("SELECT COALESCE(SUM(cost_inr),0) c FROM llm_usage")[0]["c"]
-    double_writes = sum(1 for awb in {w["awb"] for w in fake.write_log}
-                        for act in ("reattempt", "address", "payment-mode", "rto", "opt-out")
-                        if len([w for w in fake.write_log if w["awb"] == awb and w["action"] == act]) > 1)
+    double_writes = sum(
+        1
+        for awb in {w["awb"] for w in fake.write_log}
+        for act in ("reattempt", "address", "payment-mode", "rto", "opt-out")
+        if len([w for w in fake.write_log if w["awb"] == awb and w["action"] == act]) > 1
+    )
     share = lambda table: {k: f"{v[0]}/{v[1]}" for k, v in sorted(table.items())}
     pct = lambda a_, b_: round(100 * a_ / b_, 1) if b_ else None
     rep = {
         "mode": "deterministic (rules only; no LLM calls; in-process fake TMS)",
         "conversations": res["total"],
         "outcome_accuracy_pct": round(100 * res["ok"] / res["total"], 1),
-        "tms_writeback_accuracy_pct": round(100 * sum(by_action[k][0] for k in ("reattempt", "address_update", "prepaid", "rto", "opt_out"))
-                                            / max(1, sum(by_action[k][1] for k in ("reattempt", "address_update", "prepaid", "rto", "opt_out"))), 1),
+        "tms_writeback_accuracy_pct": round(
+            100
+            * sum(by_action[k][0] for k in ("reattempt", "address_update", "prepaid", "rto", "opt_out"))
+            / max(1, sum(by_action[k][1] for k in ("reattempt", "address_update", "prepaid", "rto", "opt_out"))),
+            1,
+        ),
         "intent_accuracy_pct": round(100 * res["intent_ok"] / max(1, res["intent_total"]), 1),
         "entity_accuracy_pct": round(100 * res["entity_ok"] / max(1, res["entity_total"]), 1),
         "tool_execution_success_pct": round(100 * len(ok_runs) / max(1, len(runs)), 1),

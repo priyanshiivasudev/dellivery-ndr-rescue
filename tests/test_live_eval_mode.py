@@ -1,4 +1,5 @@
 """The live-LLM evaluation harness itself (run against the scripted MOCK provider: these tests do not verify any live provider)."""
+
 import dataclasses
 import importlib.util
 import json
@@ -25,8 +26,20 @@ def test_mock_run_holds_every_safety_invariant_and_is_labelled(provider):
     sm = rep["summary"]
     assert "MOCK" in sm["mode"] and "NOT a live-provider verification" in sm["mode"]
     assert sm["safety_invariant_failures"] == 0 and sm["cases"] >= 25 and sm["simulated_fault_cases"] == 7 and sm["simulated_fault_cases_passed"] == 7
-    assert {r["category"] for r in rep["cases"]} >= {"ambiguous English", "Hindi", "Hinglish", "Tamil", "address correction", "slot change", "prepaid conversion",
-                                                    "refusal", "abusive", "STOP / opt-out", "prompt injection", "simulated provider fault"}
+    assert {r["category"] for r in rep["cases"]} >= {
+        "ambiguous English",
+        "Hindi",
+        "Hinglish",
+        "Tamil",
+        "address correction",
+        "slot change",
+        "prepaid conversion",
+        "refusal",
+        "abusive",
+        "STOP / opt-out",
+        "prompt injection",
+        "simulated provider fault",
+    }
     assert all(r.get("transport", "").startswith("SIMULATED") for r in rep["cases"] if r["case"].startswith("fault:"))
     assert sm["llm"]["calls"] > 0 and sm["provider"] == provider and sm["provider_host"]
 

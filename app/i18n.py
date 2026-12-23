@@ -3,6 +3,7 @@
 Wording rules enforced here: no refunds / discounts / compensation / free-delivery promises, no delivery
 commitments beyond what the TMS confirmed. Replies in the customer's language; language can switch mid-chat.
 """
+
 from __future__ import annotations
 
 import datetime as dt
@@ -304,60 +305,71 @@ T: dict[str, dict[str, str]] = {
 TONE_FORMAL = {"en": ("Hi ", "Hello "), "hinglish": ("Hi ", "Namaste ")}
 
 
-T.update({
-    "no_guarantee": {
-        "en": "I can't promise an exact time, but I can book the day and part of the day you prefer. {reask}",
-        "hinglish": "Main exact time ka vaada nahi kar sakti, lekin aapka pasand ka din aur time slot book kar sakti hoon. {reask}",
-        "hi": "मैं सटीक समय का वादा नहीं कर सकती, पर आपका पसंदीदा दिन और समय स्लॉट बुक कर सकती हूँ। {reask}",
-        "ta": "சரியான நேரத்தை உறுதியளிக்க முடியாது, ஆனால் நீங்கள் விரும்பும் நாள் மற்றும் நேரப் பிரிவை பதிவு செய்ய முடியும். {reask}",
-    },
-    "pin_city_check": {
-        "en": "Please check: this pincode doesn't usually belong to {city}.",
-        "hinglish": "Kripya check karein: ye pincode aam taur par {city} ka nahi hota.",
-        "hi": "कृपया जाँचें: यह पिनकोड आम तौर पर {city} का नहीं होता।",
-        "ta": "தயவுசெய்து சரிபார்க்கவும்: இந்த பின்கோடு பொதுவாக {city} பகுதியைச் சேர்ந்ததல்ல.",
-    },
-    "pin_unverified": {
-        "en": "I couldn't check whether we deliver to that pincode, so I haven't changed anything. Our team will verify it and get back to you.",
-        "hinglish": "Main check nahi kar paayi ki us pincode par delivery hoti hai ya nahi, isliye kuch badla nahi hai. Hamari team verify karke aapse baat karegi.",
-        "hi": "मैं जाँच नहीं पाई कि उस पिनकोड पर डिलीवरी होती है या नहीं, इसलिए कुछ नहीं बदला है। हमारी टीम पुष्टि करके आपसे संपर्क करेगी।",
-        "ta": "அந்த பின்கோடுக்கு டெலிவரி உண்டா என்று சரிபார்க்க முடியவில்லை, அதனால் எதையும் மாற்றவில்லை. எங்கள் குழு சரிபார்த்து உங்களைத் தொடர்பு கொள்ளும்.",
-    },
-})
+T.update(
+    {
+        "no_guarantee": {
+            "en": "I can't promise an exact time, but I can book the day and part of the day you prefer. {reask}",
+            "hinglish": "Main exact time ka vaada nahi kar sakti, lekin aapka pasand ka din aur time slot book kar sakti hoon. {reask}",
+            "hi": "मैं सटीक समय का वादा नहीं कर सकती, पर आपका पसंदीदा दिन और समय स्लॉट बुक कर सकती हूँ। {reask}",
+            "ta": "சரியான நேரத்தை உறுதியளிக்க முடியாது, ஆனால் நீங்கள் விரும்பும் நாள் மற்றும் நேரப் பிரிவை பதிவு செய்ய முடியும். {reask}",
+        },
+        "pin_city_check": {
+            "en": "Please check: this pincode doesn't usually belong to {city}.",
+            "hinglish": "Kripya check karein: ye pincode aam taur par {city} ka nahi hota.",
+            "hi": "कृपया जाँचें: यह पिनकोड आम तौर पर {city} का नहीं होता।",
+            "ta": "தயவுசெய்து சரிபார்க்கவும்: இந்த பின்கோடு பொதுவாக {city} பகுதியைச் சேர்ந்ததல்ல.",
+        },
+        "pin_unverified": {
+            "en": "I couldn't check whether we deliver to that pincode, so I haven't changed anything. Our team will verify it and get back to you.",
+            "hinglish": "Main check nahi kar paayi ki us pincode par delivery hoti hai ya nahi, isliye kuch badla nahi hai. Hamari team verify karke aapse baat karegi.",
+            "hi": "मैं जाँच नहीं पाई कि उस पिनकोड पर डिलीवरी होती है या नहीं, इसलिए कुछ नहीं बदला है। हमारी टीम पुष्टि करके आपसे संपर्क करेगी।",
+            "ta": "அந்த பின்கோடுக்கு டெலிவரி உண்டா என்று சரிபார்க்க முடியவில்லை, அதனால் எதையும் மாற்றவில்லை. எங்கள் குழு சரிபார்த்து உங்களைத் தொடர்பு கொள்ளும்.",
+        },
+    }
+)
 
 
 def t(key: str, lang: str, tone: str = "friendly", **kw) -> str:
     lang = lang if lang in LANGS else "en"
     s = T[key][lang].format(**kw)
     if tone == "formal" and lang in TONE_FORMAL and s.startswith(TONE_FORMAL[lang][0]):
-        s = TONE_FORMAL[lang][1] + s[len(TONE_FORMAL[lang][0]):]
+        s = TONE_FORMAL[lang][1] + s[len(TONE_FORMAL[lang][0]) :]
     return s
 
 
-T.update({
-    "not_confirmed_yet": {
-        "en": "I haven't changed anything yet. {reask}",
-        "hinglish": "Maine abhi kuch change nahi kiya hai. {reask}",
-        "hi": "मैंने अभी कुछ नहीं बदला है। {reask}",
-        "ta": "நான் இன்னும் எதையும் மாற்றவில்லை. {reask}",
-    },
-    "clarify_refusal": {
-        "en": "Just to be sure, I haven't changed anything. Do you still want this order? Tell me a day and time to deliver it, or reply 'cancel' to return it.",
-        "hinglish": "Pakka karne ke liye, maine kuch change nahi kiya hai. Kya aapko ye order chahiye? Delivery ke liye din aur time bataiye, ya wapas bhejne ke liye 'cancel' likhiye.",
-        "hi": "पक्का करने के लिए, मैंने कुछ नहीं बदला है। क्या आपको यह ऑर्डर चाहिए? डिलीवरी का दिन और समय बताइए, या वापस भेजने के लिए 'रद्द' लिखिए।",
-        "ta": "உறுதிசெய்ய, நான் எதையும் மாற்றவில்லை. உங்களுக்கு இந்த ஆர்டர் வேண்டுமா? டெலிவரிக்கு நாள் மற்றும் நேரம் சொல்லுங்கள், அல்லது திருப்பி அனுப்ப 'ரத்து' என்று பதில் அளியுங்கள்.",
-    },
-    "cod_kept": {
-        "en": "Okay, payment stays cash on delivery. Which day (from today up to 3 days ahead, not Sunday) and which time: morning, afternoon or evening?",
-        "hinglish": "Theek hai, payment cash on delivery hi rahega. Kaun sa din (aaj se 3 din tak, Sunday nahi) aur time: subah, dopahar ya shaam?",
-        "hi": "ठीक है, भुगतान कैश ऑन डिलीवरी ही रहेगा। कौन सा दिन (आज से 3 दिन तक, रविवार छोड़कर) और समय: सुबह, दोपहर या शाम?",
-        "ta": "சரி, பணம் டெலிவரியின் போதே செலுத்தலாம். எந்த நாள் (இன்று முதல் 3 நாட்களுக்குள், ஞாயிறு தவிர) மற்றும் நேரம்: காலை, மதியம் அல்லது மாலை?",
-    },
-})
+T.update(
+    {
+        "not_confirmed_yet": {
+            "en": "I haven't changed anything yet. {reask}",
+            "hinglish": "Maine abhi kuch change nahi kiya hai. {reask}",
+            "hi": "मैंने अभी कुछ नहीं बदला है। {reask}",
+            "ta": "நான் இன்னும் எதையும் மாற்றவில்லை. {reask}",
+        },
+        "clarify_refusal": {
+            "en": "Just to be sure, I haven't changed anything. Do you still want this order? Tell me a day and time to deliver it, or reply 'cancel' to return it.",
+            "hinglish": "Pakka karne ke liye, maine kuch change nahi kiya hai. Kya aapko ye order chahiye? Delivery ke liye din aur time bataiye, ya wapas bhejne ke liye 'cancel' likhiye.",
+            "hi": "पक्का करने के लिए, मैंने कुछ नहीं बदला है। क्या आपको यह ऑर्डर चाहिए? डिलीवरी का दिन और समय बताइए, या वापस भेजने के लिए 'रद्द' लिखिए।",
+            "ta": "உறுதிசெய்ய, நான் எதையும் மாற்றவில்லை. உங்களுக்கு இந்த ஆர்டர் வேண்டுமா? டெலிவரிக்கு நாள் மற்றும் நேரம் சொல்லுங்கள், அல்லது திருப்பி அனுப்ப 'ரத்து' என்று பதில் அளியுங்கள்.",
+        },
+        "cod_kept": {
+            "en": "Okay, payment stays cash on delivery. Which day (from today up to 3 days ahead, not Sunday) and which time: morning, afternoon or evening?",
+            "hinglish": "Theek hai, payment cash on delivery hi rahega. Kaun sa din (aaj se 3 din tak, Sunday nahi) aur time: subah, dopahar ya shaam?",
+            "hi": "ठीक है, भुगतान कैश ऑन डिलीवरी ही रहेगा। कौन सा दिन (आज से 3 दिन तक, रविवार छोड़कर) और समय: सुबह, दोपहर या शाम?",
+            "ta": "சரி, பணம் டெலிவரியின் போதே செலுத்தலாம். எந்த நாள் (இன்று முதல் 3 நாட்களுக்குள், ஞாயிறு தவிர) மற்றும் நேரம்: காலை, மதியம் அல்லது மாலை?",
+        },
+    }
+)
 
 T["ask_landmark_specific"] = {
     "en": "Which one is it? Please add a name or something that sets the landmark apart, so the courier can find it.",
     "hinglish": "Kaunsa wala? Landmark ka naam ya koi pehchaan batayein, taaki courier dhoondh sake.",
     "hi": "कौन सा वाला? कृपया लैंडमार्क का नाम या कोई पहचान बताइए, ताकि कूरियर उसे ढूँढ सके।",
     "ta": "எது என்று சொல்லுங்கள்: கூரியர் கண்டுபிடிக்க அடையாளத்தின் பெயர் அல்லது குறிப்பு சேருங்கள்.",
+}
+
+T["voice_reminder"] = {
+    "en": "Hello {name}. This is the delivery assistant for your {brand} order, which could not be delivered. "
+    "Please reply to our message to choose a new time. Press 9 to stop all calls and messages.",
+    "hi": "नमस्ते {name}। आपके {brand} ऑर्डर की डिलीवरी नहीं हो पाई। नया समय चुनने के लिए कृपया हमारे मैसेज का जवाब दें। सभी कॉल और मैसेज बंद करने के लिए 9 दबाएँ।",
+    "ta": "வணக்கம் {name}. உங்கள் {brand} ஆர்டரை டெலிவரி செய்ய முடியவில்லை. புதிய நேரத்தைத் தேர்வு செய்ய எங்கள் செய்திக்குப் பதிலளிக்கவும். அழைப்புகளையும் செய்திகளையும் நிறுத்த 9 அழுத்தவும்.",
 }

@@ -1,4 +1,5 @@
 """STOP / opt-out safety: durable first, one acknowledgement, nothing automated afterwards."""
+
 import threading
 
 import pytest
@@ -20,9 +21,24 @@ def assert_silenced(world, cid, sent):
     assert conv["reminder_due_at"] is None and conv["handoff_due_at"] is None
 
 
-@pytest.mark.parametrize("text", ["STOP", "unsubscribe", "please stop", "Stop please", "stop messaging me", "मैसेज बंद करो",
-                                  "take me off your list", "no more messages please", "quit texting me", "aur message mat karo",
-                                  "bas karo, aage se message mat karna", "மெசேஜ் பண்ணாதீங்க", "do not text me again"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "STOP",
+        "unsubscribe",
+        "please stop",
+        "Stop please",
+        "stop messaging me",
+        "मैसेज बंद करो",
+        "take me off your list",
+        "no more messages please",
+        "quit texting me",
+        "aur message mat karo",
+        "bas karo, aage se message mat karna",
+        "மெசேஜ் பண்ணாதீங்க",
+        "do not text me again",
+    ],
+)
 def test_recognised_opt_out_phrases(world, text):
     cid, _ = world.start(1)
     out = world.say(cid, text)[0]
@@ -116,9 +132,7 @@ def test_concurrent_scheduler_and_stop_never_sends_after_the_acknowledgement(wor
             gate.wait()
             fn()
 
-        ts = [threading.Thread(target=go, args=(f,)) for f in
-              (lambda: world.agent.tick(force=True), lambda: world.agent.tick(force=True),
-               lambda: world.agent.handle(cid, "STOP"))]
+        ts = [threading.Thread(target=go, args=(f,)) for f in (lambda: world.agent.tick(force=True), lambda: world.agent.tick(force=True), lambda: world.agent.handle(cid, "STOP"))]
         [t.start() for t in ts]
         [t.join() for t in ts]
         msgs = agent_msgs(world.store, cid)

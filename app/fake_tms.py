@@ -4,6 +4,7 @@ It mirrors what we observed from the real sandbox: idempotency replay header, da
 6-digit pincode rule, the same response shapes, and (importantly) NO state guards, e.g. a re-attempt
 after RTO succeeds. Fault injection: random 500s, and "lost response" (write applied, response dropped).
 """
+
 from __future__ import annotations
 
 import datetime as dt
@@ -22,8 +23,16 @@ def _now() -> dt.datetime:
 
 
 class FakeTMS:
-    def __init__(self, ndrs: list[dict] | None = None, *, fail_rate: float = 0.0, lose_response_rate: float = 0.0,
-                 seed: int = 7, unserviceable: set[str] | None = None, today: dt.date | None = None):
+    def __init__(
+        self,
+        ndrs: list[dict] | None = None,
+        *,
+        fail_rate: float = 0.0,
+        lose_response_rate: float = 0.0,
+        seed: int = 7,
+        unserviceable: set[str] | None = None,
+        today: dt.date | None = None,
+    ):
         self.rng = random.Random(seed)
         self.fail_rate, self.lose_response_rate = fail_rate, lose_response_rate
         self.today = today
@@ -39,9 +48,15 @@ class FakeTMS:
     def add(self, ndr: dict) -> None:
         self.ndrs[ndr["awb"]] = ndr
         self.ship[ndr["awb"]] = {
-            "awb": ndr["awb"], "brand": ndr["brand"], "status": "NDR", "payment_mode": ndr.get("payment_mode", "COD"),
-            "cod_amount": ndr.get("cod_amount"), "address": dict(ndr["address"]), "next_attempt": None,
-            "opted_out": False, "payment_link": None,
+            "awb": ndr["awb"],
+            "brand": ndr["brand"],
+            "status": "NDR",
+            "payment_mode": ndr.get("payment_mode", "COD"),
+            "cod_amount": ndr.get("cod_amount"),
+            "address": dict(ndr["address"]),
+            "next_attempt": None,
+            "opted_out": False,
+            "payment_link": None,
             "timeline": [{"at": _now().isoformat(), "event": "DELIVERY_FAILED", "detail": ndr["reason_code"]}],
         }
 
@@ -86,7 +101,7 @@ class FakeTMS:
             per = int(params.get("per_page", 50))
             page = int(params.get("page", 1))
             rows = [n for a, n in self.ndrs.items() if self.ship[a]["status"] == "NDR"] if params.get("status", "open") == "open" else []
-            chunk = rows[(page - 1) * per: page * per]
+            chunk = rows[(page - 1) * per : page * per]
             nxt = page + 1 if page * per < len(rows) else None
             return httpx.Response(200, json={"data": chunk, "page": page, "per_page": per, "total": len(rows), "next_page": nxt})
         m = re.fullmatch(r"/v1/pincodes/(\w+)", path)

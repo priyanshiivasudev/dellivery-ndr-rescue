@@ -7,6 +7,7 @@ Design rules
   TMSAmbiguousWrite and the caller reconciles by reading the shipment back; we never blindly resend.
 * All calls pass through a per-API-key sliding-window limiter (the TMS allows 30/min; we default to 28).
 """
+
 from __future__ import annotations
 
 import logging
@@ -46,8 +47,7 @@ class TMSAmbiguousWrite(Exception):
 class RateLimiter:
     """Sliding-window limiter, thread-safe, shared per API key."""
 
-    def __init__(self, max_calls: int = 28, per: float = 60.0,
-                 clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep):
+    def __init__(self, max_calls: int = 28, per: float = 60.0, clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep):
         self.max_calls, self.per, self.clock, self.sleep = max_calls, per, clock, sleep
         self._calls: deque[float] = deque()
         self._blocked_until = 0.0
@@ -89,9 +89,17 @@ def limiter_for(api_key: str, max_calls: int) -> RateLimiter:
 
 
 class TMSClient:
-    def __init__(self, api_key: str, base_url: str | None = None, *, transport: httpx.BaseTransport | None = None,
-                 limiter: RateLimiter | None = None, sleep: Callable[[float], None] = time.sleep,
-                 timeout: float | None = None, max_retries: int | None = None):
+    def __init__(
+        self,
+        api_key: str,
+        base_url: str | None = None,
+        *,
+        transport: httpx.BaseTransport | None = None,
+        limiter: RateLimiter | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+        timeout: float | None = None,
+        max_retries: int | None = None,
+    ):
         s = get_settings()
         self.api_key = api_key
         self.base_url = (base_url or s.tms_base_url).rstrip("/")
@@ -104,12 +112,11 @@ class TMSClient:
 
     # ------------------------------------------------------------------ core
     def _backoff(self, attempt: int) -> None:
-        delay = min(8.0, 0.4 * (2 ** attempt)) * (0.75 + random.random() / 2)
+        delay = min(8.0, 0.4 * (2**attempt)) * (0.75 + random.random() / 2)
         self.stats["retries"] += 1
         self.sleep(delay)
 
-    def _request(self, method: str, path: str, *, body: Any = None, params: dict | None = None,
-                 idem_key: str | None = None, write: bool = False) -> Any:
+    def _request(self, method: str, path: str, *, body: Any = None, params: dict | None = None, idem_key: str | None = None, write: bool = False) -> Any:
         headers = {"Authorization": f"Bearer {self.api_key}", "Accept": "application/json"}
         if idem_key:
             headers["Idempotency-Key"] = idem_key
@@ -194,8 +201,7 @@ class TMSClient:
 
     # ------------------------------------------------------------------ writes (idempotent)
     def reattempt(self, awb: str, date: str, slot: str, note: str, idem_key: str) -> dict:
-        return self._request("POST", f"/v1/shipments/{awb}/reattempt", body={"date": date, "slot": slot, "note": note},
-                             idem_key=idem_key, write=True)
+        return self._request("POST", f"/v1/shipments/{awb}/reattempt", body={"date": date, "slot": slot, "note": note}, idem_key=idem_key, write=True)
 
     def update_address(self, awb: str, line1: str, landmark: str | None, city: str, pincode: str, idem_key: str) -> dict:
         body = {"line1": line1, "city": city, "pincode": pincode}
@@ -204,8 +210,7 @@ class TMSClient:
         return self._request("POST", f"/v1/shipments/{awb}/address", body=body, idem_key=idem_key, write=True)
 
     def switch_prepaid(self, awb: str, idem_key: str) -> dict:
-        return self._request("POST", f"/v1/shipments/{awb}/payment-mode", body={"mode": "prepaid"},
-                             idem_key=idem_key, write=True)
+        return self._request("POST", f"/v1/shipments/{awb}/payment-mode", body={"mode": "prepaid"}, idem_key=idem_key, write=True)
 
     def confirm_rto(self, awb: str, reason: str, idem_key: str) -> dict:
         return self._request("POST", f"/v1/shipments/{awb}/rto", body={"reason": reason}, idem_key=idem_key, write=True)

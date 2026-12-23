@@ -1,4 +1,5 @@
 """Two brands with different permissions and languages; brand-scoped metrics and operator access; privacy regressions."""
+
 import json
 import logging
 
@@ -104,8 +105,7 @@ def test_console_list_filters_and_urgent_queue(two_brands):
     assert [x["id"] for x in done] == [waiting] and done[0]["status_label"] == "action_confirmed_by_tms"
 
 
-@pytest.mark.parametrize("content", ["not json", json.dumps({"brands": {"Plum": {"allowed_actions": ["refund"]}}}),
-                                     json.dumps({"brands": {"Plum": {"languages": []}}}), None])
+@pytest.mark.parametrize("content", ["not json", json.dumps({"brands": {"Plum": {"allowed_actions": ["refund"]}}}), json.dumps({"brands": {"Plum": {"languages": []}}}), None])
 def test_untrustworthy_brand_config_fails_safe(tmp_path, monkeypatch, content):
     cfg = tmp_path / "brands.json"
     if content is not None:
@@ -113,6 +113,7 @@ def test_untrustworthy_brand_config_fails_safe(tmp_path, monkeypatch, content):
     monkeypatch.setenv("BRAND_CONFIG_PATH", str(cfg))
     assert brand_config("Plum")["allowed_actions"] == [] and brand_config("Plum")["rto_requires_ops_review"]
     import dataclasses
+
     prod = dataclasses.replace(get_settings(), app_env="production", secret_key="x" * 32, ops_tokens={"a" * 20: "admin"})
     with pytest.raises(ConfigError, match="brand config"):
         validate_settings(prod)
