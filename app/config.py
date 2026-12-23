@@ -27,7 +27,9 @@ class Settings:
     tms_default_key: str | None
     db_path: str
     eval_enabled: bool
-    anthropic_key: str | None
+    anthropic_key: str | None  # the LLM API key (Anthropic, or any OpenAI-compatible provider)
+    llm_provider: str  # anthropic | openai (OpenAI-compatible: Groq, OpenRouter, Gemini, ...)
+    llm_base_url: str | None
     llm_model: str
     llm_price_in_usd_per_mtok: float
     llm_price_out_usd_per_mtok: float
@@ -63,11 +65,13 @@ def get_settings() -> Settings:
         tms_default_key=os.getenv("TMS_API_KEY") or None,
         db_path=os.getenv("DB_PATH", str(ROOT / "data" / "ndr.db")),
         eval_enabled=_bool("EVAL_ENDPOINTS_ENABLED", False),
-        anthropic_key=os.getenv("ANTHROPIC_API_KEY") or None,
-        llm_model=os.getenv("LLM_MODEL", "claude-haiku-5-5"),
+        anthropic_key=os.getenv("LLM_API_KEY") or os.getenv("ANTHROPIC_API_KEY") or None,
+        llm_provider=(os.getenv("LLM_PROVIDER") or ("openai" if os.getenv("LLM_BASE_URL") else "anthropic")).lower(),
+        llm_base_url=os.getenv("LLM_BASE_URL") or None,
+        llm_model=os.getenv("LLM_MODEL", "claude-haiku-5-5" if not os.getenv("LLM_BASE_URL") else ""),
         # Prices are configuration, not facts baked into code: set them to your contract rates.
-        llm_price_in_usd_per_mtok=float(os.getenv("LLM_PRICE_IN_USD_PER_MTOK", "1.0")),
-        llm_price_out_usd_per_mtok=float(os.getenv("LLM_PRICE_OUT_USD_PER_MTOK", "5.0")),
+        llm_price_in_usd_per_mtok=float(os.getenv("LLM_PRICE_IN_USD_PER_MTOK", "0.0" if os.getenv("LLM_BASE_URL") else "1.0")),
+        llm_price_out_usd_per_mtok=float(os.getenv("LLM_PRICE_OUT_USD_PER_MTOK", "0.0" if os.getenv("LLM_BASE_URL") else "5.0")),
         usd_inr=float(os.getenv("USD_INR", "85")),
         reminder_after_s=_int("REMINDER_AFTER_SECONDS", 1800),
         handoff_after_reminder_s=_int("HANDOFF_AFTER_REMINDER_SECONDS", 3600),

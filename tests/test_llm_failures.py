@@ -95,3 +95,25 @@ def test_llm_cost_is_recorded(world):
     cid, _ = ag.start("DLVT0001", "k")
     ag.handle(cid, "hmmmm")
     assert world.store.q("SELECT in_tokens,out_tokens,cost_inr FROM llm_usage")[0]["cost_inr"] > 0
+
+
+def test_openai_compatible_provider_works_and_fails_closed(world):
+    s = dataclasses.replace(world.settings, anthropic_key="free-key", llm_provider="openai", llm_base_url="https://free.example/v1", llm_model="m")
+    seen = {}
+
+    def good(req):
+        seen["url"], seen["auth"], seen["body"] = str(req.url), req.headers["authorization"], req.content.decode()
+        content = json.dumps({"intents": [{"intent": "RESCHEDULE_REQUEST", "confidence": 0.9}], "date_offset": 1, "slot": "morning"})
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}], "usage": {"prompt_tokens": 90, "completion_tokens": 15}})
+
+    ag = Agent(world.store, world.tools, s, LLMNLU(world.store, s, transport=httpx.MockTransport(good)))
+    cid, _ = ag.start("DLVT0001", "k")
+    ag.handle(cid, "the usual thing please")
+    assert seen["url"] == "https://free.example/v1/chat/completions" and seen["auth"] == "Bearer free-key"
+    assert "Asha" not in seen["body"] and not world.fake.write_log
+    assert world.store.get(cid)["state"] == "AWAITING_CONFIRMATION"
+    for bad in (httpx.Response(200, json={"choices": []}), httpx.Response(200, json={"choices": [{"message": {"content": None}}]}),
+                httpx.Response(429, json={}), httpx.Response(403, json={})):
+        ag2 = Agent(world.store, world.tools, s, LLMNLU(world.store, s, transport=httpx.MockTransport(lambda r, b=bad: b)))
+        c2, _ = ag2.start("DLVT0002", f"k{id(bad)}")
+        assert ag2.handle(c2, "hmmmm odd") and not [w for w in world.fake.write_log if w["awb"] == "DLVT0002"]

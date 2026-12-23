@@ -37,19 +37,44 @@ Pick UNRELATED_QUERY for anything not about this delivery. Pick STOP only if the
 class LLMNLU:
     @property
     def url(self) -> str:
-        return os.getenv("ANTHROPIC_BASE_URL", "https://api.anthropic.com").rstrip("/") + "/v1/messages"
+        if self.s.llm_provider == "openai":
+            return (self.s.llm_base_url or "https://api.openai.com/v1").rstrip("/") + "/chat/completions"
+        return (self.s.llm_base_url or os.getenv("ANTHROPIC_BASE_URL", "https://api.anthropic.com")).rstrip("/") + "/v1/messages"
 
     def __init__(self, store: Store, settings: Settings, transport: httpx.BaseTransport | None = None):
         self.store, self.s = store, settings
         self.http = httpx.Client(timeout=15, transport=transport)
 
+    def _request(self, user: str) -> tuple[dict, dict]:
+        if self.s.llm_provider == "openai":  # OpenAI-compatible chat completions (most free tiers)
+            body = {"model": self.s.llm_model, "max_tokens": 200, "temperature": 0,
+                    "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]}
+            return body, {"authorization": f"Bearer {self.s.anthropic_key}", "content-type": "application/json"}
+        body = {"model": self.s.llm_model, "max_tokens": 200, "system": SYSTEM, "messages": [{"role": "user", "content": user}]}
+        return body, {"x-api-key": self.s.anthropic_key, "anthropic-version": "2023-06-01", "content-type": "application/json"}
+
+    def _extract(self, data: dict) -> tuple[str, int, int]:
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        openai = self.s.llm_provider == "openai"
+        try:
+            tin = int(usage.get("prompt_tokens" if openai else "input_tokens", 0))
+            tout = int(usage.get("completion_tokens" if openai else "output_tokens", 0))
+        except (TypeError, ValueError):
+            tin = tout = 0
+        if openai:
+            ch = data.get("choices")
+            msg = ch[0].get("message") if isinstance(ch, list) and ch and isinstance(ch[0], dict) else None
+            c = msg.get("content") if isinstance(msg, dict) else None
+            return (c if isinstance(c, str) else ""), tin, tout
+        blocks = data.get("content") if isinstance(data.get("content"), list) else []
+        txt = "".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
+        return txt, tin, tout
+
     def classify(self, conv: dict, text: str, base: N.NLU, ndr_fragments: list[str], state_hint: str) -> N.NLU | None:
         if not self.s.llm_enabled:
             return None
         masked = mask_text(text, ndr_fragments)
-        body = {"model": self.s.llm_model, "max_tokens": 200, "system": SYSTEM,
-                "messages": [{"role": "user", "content": f"State: {state_hint}\nMessage: {masked}"}]}
-        headers = {"x-api-key": self.s.anthropic_key, "anthropic-version": "2023-06-01", "content-type": "application/json"}
+        body, headers = self._request(f"State: {state_hint}\nMessage: {masked}")
         data = None
         for attempt in range(2):  # one retry for 429 / 5xx / timeouts, then give up: the rule layer already has an answer
             try:
@@ -73,15 +98,9 @@ class LLMNLU:
                 return None
         if not isinstance(data, dict):
             return None
-        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-        try:
-            tin, tout = int(usage.get("input_tokens", 0)), int(usage.get("output_tokens", 0))
-        except (TypeError, ValueError):
-            tin = tout = 0
+        txt, tin, tout = self._extract(data)
         cost = (tin * self.s.llm_price_in_usd_per_mtok + tout * self.s.llm_price_out_usd_per_mtok) / 1e6 * self.s.usd_inr
         self.store.add_llm_usage(conv["id"], tin, tout, cost)
-        blocks = data.get("content") if isinstance(data.get("content"), list) else []
-        txt = "".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
         return self._parse(txt, base)
 
     @staticmethod
