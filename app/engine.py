@@ -334,7 +334,7 @@ class Agent:
                 return self._say(conv, prefix + [self._tx(conv, "ask_address_all")], out)
             if wf == "refusal":
                 return self._say(conv, prefix + [self._tx(conv, "options_generic")], out)
-            return self._say(conv, prefix + [self._tx(conv, "ask_day_slot")], out)
+            return self._say(conv, prefix + [self._reask(conv)], out)
         if "REJECTION" in names:  # "no" to our offer: they do not want a retry. Ask before returning anything.
             if wf in ("reschedule", "refusal", "prepaid"):
                 return self._propose(conv, "rto", {"reason": "customer declined re-attempt"}, out, prefix)
@@ -576,6 +576,8 @@ class Agent:
         if wf == "reschedule":
             if ents.get("date") and not ents.get("slot"):
                 return self._tx(conv, "ask_slot", day=I.day_label(dt.date.fromisoformat(ents["date"]), lang))
+            if ents.get("slot") and not ents.get("date"):
+                return self._tx(conv, "ask_day", slot=I.slot_label(ents["slot"], lang), options=self._day_options(conv))
             return self._tx(conv, "reask_day_slot")
         return self._tx(conv, "options_generic")
 

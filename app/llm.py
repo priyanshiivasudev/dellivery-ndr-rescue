@@ -47,8 +47,10 @@ class LLMNLU:
 
     def _request(self, user: str) -> tuple[dict, dict]:
         if self.s.llm_provider == "openai":  # OpenAI-compatible chat completions (most free tiers)
-            body = {"model": self.s.llm_model, "max_tokens": 200, "temperature": 0,
+            body = {"model": self.s.llm_model, "max_tokens": 400, "temperature": 0,
                     "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]}
+            if "gpt-oss" in self.s.llm_model:  # reasoning models otherwise spend the whole budget thinking and return no content
+                body["reasoning_effort"] = "low"
             return body, {"authorization": f"Bearer {self.s.anthropic_key}", "content-type": "application/json"}
         body = {"model": self.s.llm_model, "max_tokens": 200, "system": SYSTEM, "messages": [{"role": "user", "content": user}]}
         return body, {"x-api-key": self.s.anthropic_key, "anthropic-version": "2023-06-01", "content-type": "application/json"}

@@ -28,7 +28,7 @@ baar band pagal bekaar bekar bewakoof paisa paise cash-nahi dobara ek accha achh
 jeeta jeet khatam dedo dijiye kijiye kijie milega milegi nikal wala wali yahan wahan lekin magar kyunki isliye mat""".split())
 TANGLISH = set("naalai naalaiku nalai maalai malai kaalai kalai mathiyam seri sari illai illa vendam venum vendum ennaku enakku "
                "nan naan unga ungal amma appa irukku illaya sollunga vaanga vaarunga anuppunga".split())
-EN_COMMON = set("""the is are was were be to of and or in on at for with please i my me you your it this that yes no ok okay
+EN_COMMON = set("""the is are was were be to of and or in on at for with please-x correct thanks thank right i my me you your it this that
 what when where why how can will would could should deliver delivery order address pincode pin code landmark near tomorrow today
 evening morning afternoon sorry missed call come day after not want need cancel return refund money pay online link send cash
 travelling traveling home time again later never ordered stupid idiots useless worst company hell wasting dont don't do did""".split())
@@ -103,7 +103,7 @@ NOT_ORDERED = rx(r"never ordered", r"(did not|didn't|didnt|do not|don't|haven't|
                  r"i did not order", r"didn.?t order", r"order (hi )?nahi kiya", r"maine (yeh |ye |ise )?order (hi )?nahi", r"order nahi (kiya|diya)",
                  r"ऑर्डर नहीं (किया|दिया)", r"ऑर्डर ही नहीं", r"order नहीं", r"ஆர்டர் செய்யவில்லை", r"ஆர்டர் பண்ணவில்லை", r"ஆர்டர் பண்ணல",
                  r"nobody ordered", r"someone else ordered", r"not mine")
-REFUSAL = rx(r"don'?t want", r"do not want", r"dont want", r"no longer want", r"not want", r"cancel", r"return (it|this|the)", r"take it back",
+REFUSAL = rx(r"don'?t (think i )?(want|need)", r"do not (think i )?(want|need)", r"no longer (want|need)", r"don'?t want", r"do not want", r"dont want", r"no longer want", r"not want", r"cancel", r"return (it|this|the)", r"take it back",
              r"send it back", r"return kar", r"wapas (le|bhej)", r"nahi chahiye", r"nhi chahiye", r"mat bhejo order", r"refuse", r"reject",
              r"नहीं चाहिए", r"नही चाहिए", r"वापस ले", r"वापस भेज", r"रद्द", r"कैंसिल", r"இனி வேண்டாம்", r"வேண்டாம்", r"திருப்பி அனுப்ப",
              r"ரத்து", r"கேன்சல்", r"வேண்டாம")
@@ -252,6 +252,10 @@ def parse_address(text: str, force_address: bool = False) -> dict:
         s2 = LEAD_STRIP.sub("", s).strip()
         s = s2
     segs = [x.strip(" .।;") for x in re.split(r"[,\n;]", s) if x.strip(" .।;")]
+    segs = [LEAD_STRIP.sub("", x).strip() or x for x in segs]
+    if len(segs) > 1:  # "my flat number was missing, it's 4B Rosewood..." : the first clause is chatter, not address
+        segs = [x for i, x in enumerate(segs) if not (i < len(segs) - 1 and CUE_SENTENCE.search(x) and not re.search(r"\d{5,}", x)
+                                                      and re.search(r"\b(was|is|were|hai|tha|thi|the)\b|है|था|थी|இல்லை|தவறு", x, re.I))]
     line_parts: list[str] = []
     for seg in segs:
         pm = re.search(rf"{PIN_KW}\s*[:\-]?\s*(\d{{5,6}})(?!\d)", seg, re.I)
