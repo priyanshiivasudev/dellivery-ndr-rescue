@@ -19,7 +19,8 @@ from pydantic import BaseModel, Field
 from .config import Settings, get_settings, validate_settings
 from .db import Busy, Store
 from .engine import Agent, NotFound
-from .ingest import EventProcessor, event_id_for
+from .identity import identity
+from .ingest import EventProcessor
 from .llm import LLMNLU
 from .opsview import conversation_list, metrics
 from .pii import install_log_masking
@@ -273,15 +274,16 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
         if not isinstance(awb, str) or not (3 <= len(awb) <= 64):
             raise HTTPException(422, "awb missing or invalid")
         explicit = body.get("event_id") if isinstance(body.get("event_id"), (str, int)) else None
-        ndr_id = ev.get("ndr_id") if isinstance(ev.get("ndr_id"), str) else None
         explicit = str(explicit)[:100] if explicit is not None else None
-        eid = event_id_for(ndr_id, awb, explicit, ev)
+        eid = processor.resolve(awb, ev, explicit)
         prev = store.event_get(eid)
-        if prev and prev["status"] == "processed":
+        if prev and prev["status"] == "processed" and (identity(ev) or eid.startswith("hook:")):
             if explicit:
                 store.event_receive(eid, "webhook", awb, hook_event_id=explicit)  # audit only; the row is unchanged
+                if prev.get("conv_id"):  # the row keeps the first id; every later delivery id is on the timeline
+                    store.event(prev["conv_id"], awb, "duplicate_delivery_ignored", hook_event_id=explicit)
             return {"status": "duplicate_ignored", "event_id": eid}
-        processor.submit(eid, "webhook", awb, hook_event_id=explicit)  # durable before anything else can fail
+        processor.submit(eid, "webhook", awb, hook_event_id=explicit, record=ev)  # durable before anything else can fail
         if prev and prev["status"] == "processing":
             return {"status": "in_progress", "event_id": eid}
         bg.add_task(processor.process, eid)

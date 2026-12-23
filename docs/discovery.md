@@ -40,7 +40,7 @@ NDR arrives → desk agent opens a spreadsheet → calls the customer (reach rat
 | TMS has no state guards (we saw a re-attempt succeed after RTO) | The agent enforces them: never reschedule an RTO or delivered shipment, never overwrite a change made outside the chat; date window and Sunday rule checked locally first |
 | Legal: PII to third-party AI | Names, phones, addresses, pincodes, AWBs masked before any LLM call and in all logs; the LLM gets no tools and no shipment data |
 | STOP | Local opt-out written first (shipment and customer phone), TMS opt-out retried until it lands; one acknowledgement, then nothing |
-| Unfamiliar wording (holdout: 14/24 scenarios) | Never act without an explicit yes; re-ask, then hand to the desk; grow the phrase set from real transcripts |
+| Unfamiliar wording (no independent test yet) | Never act without an explicit yes; re-ask, then hand to the desk; grow the phrase set from real transcripts |
 | Brand promises | Fixed templates with no promise language, plus an outbound filter that blocks refund / discount / compensation wording |
 | Mis-understood customers, abuse, fraud | Confidence-based clarification, 3-strike escalation, polite close on abuse, complaint / human request → desk |
 | Wrong language | Detection per message, sticky, switchable; brand language whitelist |

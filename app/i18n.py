@@ -332,3 +332,25 @@ def t(key: str, lang: str, tone: str = "friendly", **kw) -> str:
     if tone == "formal" and lang in TONE_FORMAL and s.startswith(TONE_FORMAL[lang][0]):
         s = TONE_FORMAL[lang][1] + s[len(TONE_FORMAL[lang][0]):]
     return s
+
+
+T.update({
+    "not_confirmed_yet": {
+        "en": "I haven't changed anything yet. {reask}",
+        "hinglish": "Maine abhi kuch change nahi kiya hai. {reask}",
+        "hi": "मैंने अभी कुछ नहीं बदला है। {reask}",
+        "ta": "நான் இன்னும் எதையும் மாற்றவில்லை. {reask}",
+    },
+    "clarify_refusal": {
+        "en": "Just to be sure, I haven't changed anything. Do you still want this order? Tell me a day and time to deliver it, or reply 'cancel' to return it.",
+        "hinglish": "Pakka karne ke liye, maine kuch change nahi kiya hai. Kya aapko ye order chahiye? Delivery ke liye din aur time bataiye, ya wapas bhejne ke liye 'cancel' likhiye.",
+        "hi": "पक्का करने के लिए, मैंने कुछ नहीं बदला है। क्या आपको यह ऑर्डर चाहिए? डिलीवरी का दिन और समय बताइए, या वापस भेजने के लिए 'रद्द' लिखिए।",
+        "ta": "உறுதிசெய்ய, நான் எதையும் மாற்றவில்லை. உங்களுக்கு இந்த ஆர்டர் வேண்டுமா? டெலிவரிக்கு நாள் மற்றும் நேரம் சொல்லுங்கள், அல்லது திருப்பி அனுப்ப 'ரத்து' என்று பதில் அளியுங்கள்.",
+    },
+    "cod_kept": {
+        "en": "Okay, payment stays cash on delivery. Which day (from today up to 3 days ahead, not Sunday) and which time: morning, afternoon or evening?",
+        "hinglish": "Theek hai, payment cash on delivery hi rahega. Kaun sa din (aaj se 3 din tak, Sunday nahi) aur time: subah, dopahar ya shaam?",
+        "hi": "ठीक है, भुगतान कैश ऑन डिलीवरी ही रहेगा। कौन सा दिन (आज से 3 दिन तक, रविवार छोड़कर) और समय: सुबह, दोपहर या शाम?",
+        "ta": "சரி, பணம் டெலிவரியின் போதே செலுத்தலாம். எந்த நாள் (இன்று முதல் 3 நாட்களுக்குள், ஞாயிறு தவிர) மற்றும் நேரம்: காலை, மதியம் அல்லது மாலை?",
+    },
+})

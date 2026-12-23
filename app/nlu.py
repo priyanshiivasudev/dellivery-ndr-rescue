@@ -11,11 +11,15 @@ import re
 import unicodedata
 from dataclasses import dataclass, field
 
+from . import intent as V
+
 INTENTS = ["RESCHEDULE_REQUEST", "ADDRESS_CORRECTION", "LANDMARK_PROVIDED", "PINCODE_PROVIDED", "SWITCH_TO_PREPAID",
            "REFUSAL", "NOT_ORDERED", "CONFIRMATION", "REJECTION", "CLARIFICATION", "COMPLAINT", "STOP",
            "ABUSIVE_MESSAGE", "UNRELATED_QUERY",
            # extensions: needed to route correctly
-           "HUMAN_REQUEST", "DISCOUNT_REQUEST", "PROMPT_INJECTION", "GUARANTEE_REQUEST"]
+           "HUMAN_REQUEST", "DISCOUNT_REQUEST", "PROMPT_INJECTION", "GUARANTEE_REQUEST",
+           # 'ok' is not consent; a conditional or contradictory refusal needs a question; cash is a payment preference
+           "ACKNOWLEDGEMENT", "UNCLEAR_REFUSAL", "COD_PREFERRED"]
 
 DEV = re.compile(r"[\u0900-\u097F]")
 TAM = re.compile(r"[\u0B80-\u0BFF]")
@@ -131,10 +135,6 @@ NOT_ORDERED = rx(r"never ordered", r"(did not|didn't|didnt|do not|don't|haven't|
                  r"i did not order", r"didn.?t order", r"order (hi )?nahi kiya", r"maine (yeh |ye |ise )?order (hi )?nahi", r"order nahi (kiya|diya)",
                  r"ऑर्डर नहीं (किया|दिया)", r"ऑर्डर ही नहीं", r"order नहीं", r"ஆர்டர் செய்யவில்லை", r"ஆர்டர் பண்ணவில்லை", r"ஆர்டர் பண்ணல",
                  r"nobody ordered", r"someone else ordered", r"not mine")
-REFUSAL = rx(r"don'?t (think i )?(want|need)", r"do not (think i )?(want|need)", r"no longer (want|need)", r"don'?t want", r"do not want", r"dont want", r"no longer want", r"not want", r"cancel", r"return (it|this|the)", r"take it back",
-             r"send it back", r"return kar", r"wapas (le|bhej)", r"nahi chahiye", r"nhi chahiye", r"mat bhejo order", r"refuse", r"reject",
-             r"नहीं चाहिए", r"नही चाहिए", r"वापस ले", r"वापस भेज", r"रद्द", r"कैंसिल", r"இனி வேண்டாம்", r"வேண்டாம்", r"திருப்பி அனுப்ப",
-             r"ரத்து", r"கேன்சல்", r"வேண்டாம", r"(?<![a-z])(?:venam|vendam|vendaam)(?![a-z])")
 PREPAID = rx(r"online", r"\bupi\b", r"prepaid", r"pre-paid", r"pay now", r"payment link", r"pay link", r"link bhej", r"link send", r"gpay",
              r"google pay", r"phonepe", r"paytm", r"net ?banking", r"card se", r"by card", r"pay by card", r"digital",
              r"ऑनलाइन", r"यूपीआई", r"लिंक भेज", r"भुगतान", r"पेमेंट", r"ஆன்லைன்", r"யுபிஐ", r"செலுத்த", r"பேமெண்ட்", r"லிங்க்")
@@ -154,9 +154,6 @@ CLARIFY = rx(r"who are you", r"who is this", r"what is this", r"which order", r"
 LONGER_PHRASES_ADDRESS = rx(r"address", r"\bpata\b", r"पता", r"முகவரி", r"house (no|number)", r"flat", r"plot", r"landmark", r"pin ?code",
                             r"ghar ka number", r"पिनकोड", r"பின்கோடு", r"incomplete", r"street", r"road", r"nagar", r"colony", r"apartment", r"sector")
 
-YES_LATIN = {"yes", "yeah", "yep", "yup", "y", "ok", "okay", "sure", "correct", "right", "confirm", "confirmed", "proceed", "haan", "han", "haa",
-             "ha", "ji", "haanji", "hanji", "aama", "aamaam", "sahi", "theek", "thik", "bilkul", "done", "agreed", "absolutely", "aamam", "amam", "aam", "seri", "sari"}
-YES_INDIC = ["हाँ", "हां", "हा ", "जी", "सही", "ठीक", "बिल्कुल", "बिलकुल", "ओके", "ஆம்", "ஆமா", "ஆமாம்", "சரி", "ஓகே", "சரிதான்", "சரியாக"]
 NO_LATIN = {"no", "nope", "nah", "nahi", "nahin", "nhi", "illa", "illai", "venam", "vendam", "not", "wrong", "galat", "incorrect", "dont", "don't", "mat"}
 NO_INDIC = ["नहीं", "नही", "गलत", "मत ", "இல்லை", "இல்ல", "தவறு", "வேண்டாம்"]
 
@@ -210,7 +207,7 @@ NEGATED_REFUSAL = rx(r"(?:don'?t|do not|never|not to) (?:want (?:you )?to )?(?:c
                      r"(?:not|no need to) (?:cancel|return)(?:ling|ing)?",
                      r"(?:cancel|return|wapas|reject) (?:mat|nahi|nahin|na) (?:karo|karna|kijiye|kariye|bhejo|bhejna)",
                      r"mat (?:cancel|return) (?:karo|karna|kijiye)",
-                     r"(?:कैंसिल|रद्द|वापस) (?:मत|न|नहीं) (?:करो|करें|करना|कीजिए|कीजिये|भेजो|भेजें|भेजिए)",
+                     r"(?:कैंसिल|रद्द|निरस्त|वापस) (?:मत|न|नहीं) (?:करो|करें|करना|कीजिए|कीजिये|भेजो|भेजें|भेजिए)",
                      r"(?:ரத்து|கேன்சல்) (?:செய்யாதீர்கள்|செய்யாதீங்க|பண்ணாதீங்க|பண்ணாதீர்கள்|செய்ய வேண்டாம்|பண்ண வேண்டாம்)",
                      r"cancel pann?(?:a ?(?:vendam|venam)|adh?inga)")
 # "not tomorrow", "kal nahi": the named day or time is the one the customer is ruling out
@@ -359,13 +356,11 @@ def classify(text: str, *, today: dt.date, state: str = "", expecting: list[str]
 
     negated_refusal = bool(NEGATED_REFUSAL.search(t))
     meant = NEGATED_REFUSAL.sub(" ", t)  # what is left once "don't cancel" is removed
+    cod = bool(V.NEGATED_PREPAID.search(meant) or V.CASH.search(meant))
+    meant = V.NEGATED_PREPAID.sub(" ", meant)
     not_ordered = bool(NOT_ORDERED.search(t))
     if not_ordered:
         I.append(("NOT_ORDERED", 0.92))
-    refusal = bool(REFUSAL.search(meant)) and not (re.search(r"वेண்டாம்", t))
-    if refusal and not (strong_abuse and not not_ordered and not re.search(r"cancel|return|नहीं चाहिए|nahi chahiye|வேண்டாம்|ரத்து", t)):
-        # "mat" alone or "wrong item" etc. don't count; REFUSAL words are explicit
-        I.append(("REFUSAL", 0.9 if not_ordered or re.search(r"cancel|return|wapas|वापस|रद्द|திருப்பி|ரத்து|don'?t want|nahi chahiye|नहीं चाहिए", t) else 0.7))
 
     # ---- entities
     affirmed = NEGATED_WHEN.sub(" ", t)
@@ -411,28 +406,42 @@ def classify(text: str, *, today: dt.date, state: str = "", expecting: list[str]
         I.append(("ADDRESS_CORRECTION", 0.6))  # says the address is wrong but gave no details yet
         ents["address_details_missing"] = True
 
-    prepaid = bool(PREPAID.search(t)) and not unrelated
-    if prepaid and not refusal:
-        I.append(("SWITCH_TO_PREPAID", 0.9 if re.search(r"online|upi|link|ऑनलाइन|ஆன்லைன்|prepaid|யுபிஐ", t) else 0.7))
+    # ---- refusal: judged on what is being turned down; an insult alone is not a refusal
+    new_time = bool({"slot", "date_offset", "date_iso"} & ents.keys()) and not ents.get("date_weak")
+    verdict = V.refusal(meant, has_new_time=new_time)
+    if verdict and strong_abuse and not not_ordered and not re.search(r"cancel|return|नहीं चाहिए|nahi chahiye|வேண்டாம்|ரத்து", t):
+        verdict = None
+    refusal = verdict == "refusal"
+    if refusal:
+        I.append(("REFUSAL", 0.9))
+    elif verdict == "unclear":
+        I.append(("UNCLEAR_REFUSAL", 0.8))
+
+    prepaid = bool(PREPAID.search(meant)) and not unrelated
+    if prepaid and not verdict:
+        I.append(("SWITCH_TO_PREPAID", 0.9 if re.search(r"online|upi|link|ऑनलाइन|ஆன்லைன்|prepaid|யுபிஐ", meant) else 0.7))
+    if cod and not verdict:
+        I.append(("COD_PREFERRED", 0.85))
 
     has_when = ("slot" in ents) or any(k in ents for k in ("date_offset", "date_iso", "far")) and not ents.get("date_weak")
     if (has_when or (ents.get("date_weak") and ("slot" in ents or RESCHEDULE_WORDS.search(t)))) and not unrelated \
-            and not (not_ordered and not has_when):
+            and not (not_ordered and not has_when) and verdict != "unclear":
         I.append(("RESCHEDULE_REQUEST", 0.93 if ("slot" in ents and ("date_offset" in ents or "date_iso" in ents)) else 0.8))
-    elif RESCHEDULE_WORDS.search(t) and re.search(r"reschedule|re-?attempt|try again|again|dobara|phir|மீண்டும்|दोबारा|फिर", t) and not unrelated:
+    elif not verdict and RESCHEDULE_WORDS.search(t) and re.search(r"reschedule|re-?attempt|try again|again|dobara|phir|மீண்டும்|दोबारा|फिर", t) \
+            and not unrelated:
         I.append(("RESCHEDULE_REQUEST", 0.7))
 
-    # ---- confirmation / rejection
-    meant_toks = words(meant)
-    yes = (set(meant_toks) & YES_LATIN) or any(w in meant for w in YES_INDIC)
-    no = (set(meant_toks) & NO_LATIN) or any(w in meant for w in NO_INDIC)
-    if UNSURE.search(t):
-        yes = False  # "ok maybe" is not consent to change anything
+    # ---- confirmation / acknowledgement / rejection
+    rest = V.strip_refusals(meant) if refusal else meant
+    no = (set(words(rest)) & NO_LATIN) or any(w in rest for w in NO_INDIC)
+    kind = None if no else V.yes_kind(rest, words(rest))
     if negated_refusal and not has_when:
         I.append(("CLARIFICATION", 0.6))  # they want to keep the order but have not said when: ask, never propose a return
-    if yes and not no:
+    if kind == "yes":
         I.append(("CONFIRMATION", 0.9 if short else 0.6))
-    elif no and not refusal and not not_ordered:
+    elif kind == "ack" and not verdict:
+        I.append(("ACKNOWLEDGEMENT", 0.7 if short else 0.5))  # a long unclear message may go to the LLM
+    elif no and not verdict and not not_ordered:
         filler = NO_LATIN | {"thanks", "thank", "you", "sorry", "please", "ji", "hai", "hi", "bhai", "sir", "this", "is", "it", "that", "that's",
                              "thats", "i", "want", "to", "a", "the", "correct", "right"}
         bare = len(toks) <= 4 and all(w in filler for w in toks) if toks else len(t) <= 14
@@ -441,7 +450,7 @@ def classify(text: str, *, today: dt.date, state: str = "", expecting: list[str]
 
     if CLARIFY.search(t) and not unrelated:
         I.append(("CLARIFICATION", 0.8))
-    if unrelated and not any(x in n.names for x in ("ADDRESS_CORRECTION", "SWITCH_TO_PREPAID", "REFUSAL", "NOT_ORDERED")):
+    if unrelated and not any(x in n.names for x in ("ADDRESS_CORRECTION", "SWITCH_TO_PREPAID", "REFUSAL", "NOT_ORDERED", "UNCLEAR_REFUSAL")):
         I.append(("UNRELATED_QUERY", 0.9))
     elif not I and not toks and not re.search(r"\w", t):
         pass

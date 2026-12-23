@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS conversations(
   reminder_sent INTEGER DEFAULT 0, reminder_due_at TEXT, handoff_due_at TEXT, opted_out INTEGER DEFAULT 0,
   source TEXT, created_at TEXT, contacted_at TEXT, last_customer_at TEXT, last_agent_at TEXT, resolved_at TEXT, updated_at TEXT,
   review_flag TEXT, delivered_at TEXT, delivery_checked_at TEXT,
-  customer_hash TEXT, opt_out_ack_sent INTEGER DEFAULT 0);
+  customer_hash TEXT, opt_out_ack_sent INTEGER DEFAULT 0, ndr_key TEXT, ndr_ident TEXT);
 CREATE INDEX IF NOT EXISTS ix_conv_awb ON conversations(awb);
 CREATE INDEX IF NOT EXISTS ix_conv_state ON conversations(state);
 CREATE TABLE IF NOT EXISTS messages(
@@ -62,7 +62,7 @@ CREATE TABLE IF NOT EXISTS webhook_events(event_id TEXT PRIMARY KEY, received_at
 CREATE TABLE IF NOT EXISTS ingest_events(
   event_id TEXT PRIMARY KEY, source TEXT NOT NULL, awb TEXT NOT NULL, key_enc TEXT, status TEXT NOT NULL,
   attempts INTEGER DEFAULT 0, last_error TEXT, conv_id TEXT, locked_at TEXT, next_attempt_at TEXT,
-  received_at TEXT, updated_at TEXT, hook_event_id TEXT);
+  received_at TEXT, updated_at TEXT, hook_event_id TEXT, ndr_key TEXT, ndr_ident TEXT);
 CREATE INDEX IF NOT EXISTS ix_events_status ON ingest_events(status, next_attempt_at);
 CREATE TABLE IF NOT EXISTS llm_usage(
   id INTEGER PRIMARY KEY AUTOINCREMENT, conv_id TEXT, in_tokens INTEGER, out_tokens INTEGER, cost_inr REAL, at TEXT);
@@ -75,7 +75,12 @@ CREATE TABLE IF NOT EXISTS locks(name TEXT PRIMARY KEY, owner TEXT NOT NULL, exp
 # columns added after the first release: (table, column, definition)
 ADDED_COLUMNS = [("conversations", "delivered_at", "TEXT"), ("conversations", "delivery_checked_at", "TEXT"),
                  ("conversations", "customer_hash", "TEXT"), ("conversations", "opt_out_ack_sent", "INTEGER DEFAULT 0"),
-                 ("ingest_events", "hook_event_id", "TEXT")]
+                 ("ingest_events", "hook_event_id", "TEXT"), ("conversations", "ndr_key", "TEXT"), ("conversations", "ndr_ident", "TEXT"),
+                 ("ingest_events", "ndr_key", "TEXT"), ("ingest_events", "ndr_ident", "TEXT")]
+# Backstop for the lease in Agent.start: two ingestion workers can never both create a conversation for one NDR.
+# Created after the columns exist. Older rows have no ndr_key, so upgrading an existing database cannot violate it.
+INDEXES = ["CREATE UNIQUE INDEX IF NOT EXISTS ux_conv_ndr ON conversations(key_hash, ndr_key) WHERE ndr_key IS NOT NULL",
+           "CREATE INDEX IF NOT EXISTS ix_events_awb ON ingest_events(awb)"]
 SERIAL_TABLES = ("messages", "timeline", "tool_runs", "escalations", "llm_usage")
 
 
@@ -112,7 +117,7 @@ def customer_hash(phone: str | None) -> str | None:
     return hmac.new(secret.encode(), digits.encode(), hashlib.sha256).hexdigest()[:32]
 
 
-JSON_COLS = {"entities", "pending", "shipment_ctx", "meta", "detail", "request", "response", "context"}
+JSON_COLS = {"entities", "pending", "shipment_ctx", "meta", "detail", "request", "response", "context", "ndr_ident"}
 
 
 def _row(r) -> dict | None:
@@ -154,6 +159,8 @@ class Store:
                 for table, col, ddl in ADDED_COLUMNS:
                     if col not in have[table]:
                         c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+                for stmt in INDEXES:
+                    c.execute(stmt)
             return
         ddl = re.sub(r"--[^\n]*", "", SCHEMA).replace("INTEGER PRIMARY KEY AUTOINCREMENT", "BIGSERIAL PRIMARY KEY")
         ddl = re.sub(r"\bTEXT\b", 'TEXT COLLATE "C"', ddl).replace(" REAL", " DOUBLE PRECISION")  # ISO timestamps sort bytewise
@@ -165,6 +172,8 @@ class Store:
                 for table, col, kind in ADDED_COLUMNS:
                     kind = kind.replace("TEXT", 'TEXT COLLATE "C"')
                     c.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col} {kind}")
+                for stmt in INDEXES:
+                    c.execute(stmt)
 
     def _connect(self):
         if self.postgres:
@@ -288,7 +297,7 @@ class Store:
         t = now()
         f.setdefault("state", "INITIALIZED")
         cols = {"id": cid, "created_at": t, "updated_at": t, **f}
-        for k in ("entities", "pending", "shipment_ctx"):
+        for k in ("entities", "pending", "shipment_ctx", "ndr_ident"):
             if k in cols and not isinstance(cols[k], str):
                 cols[k] = json.dumps(cols[k], ensure_ascii=False)
         names = ",".join(cols)
@@ -302,7 +311,7 @@ class Store:
         if not f:
             return
         f["updated_at"] = now()
-        for k in ("entities", "pending", "shipment_ctx"):
+        for k in ("entities", "pending", "shipment_ctx", "ndr_ident"):
             if k in f and not isinstance(f[k], str):
                 f[k] = json.dumps(f[k], ensure_ascii=False)
         # An opt-out is final: a slower request holding stale data must not revive the conversation.
@@ -397,6 +406,22 @@ class Store:
             self.x("UPDATE ingest_events SET hook_event_id=? WHERE event_id=? AND hook_event_id IS NULL", (hook_event_id, event_id))
         return self.event_get(event_id)
 
+    def event_identity(self, event_id: str, ndr_key: str | None = None, ident: dict | None = None) -> None:
+        """Record what the delivery says about the NDR, then (once resolved) the canonical key and the TMS's own, fuller
+        identity, which replaces the partial one so that later partial deliveries can be matched to this row."""
+        if ident and ndr_key:
+            self.x("UPDATE ingest_events SET ndr_ident=? WHERE event_id=?", (json.dumps(ident, ensure_ascii=False), event_id))
+        elif ident:
+            self.x("UPDATE ingest_events SET ndr_ident=? WHERE event_id=? AND ndr_ident IS NULL",
+                   (json.dumps(ident, ensure_ascii=False), event_id))
+        if ndr_key:
+            self.x("UPDATE ingest_events SET ndr_key=? WHERE event_id=?", (ndr_key, event_id))
+
+    def event_reopen(self, event_id: str) -> bool:
+        """A processed row whose id does not identify one NDR is processed again when a new delivery arrives."""
+        return self.x("UPDATE ingest_events SET status='received', attempts=0, next_attempt_at=NULL, updated_at=? "
+                      "WHERE event_id=? AND status='processed'", (now(), event_id)) == 1
+
     def event_get(self, event_id: str) -> dict | None:
         return self.one("SELECT * FROM ingest_events WHERE event_id=?", (event_id,))
 
@@ -448,7 +473,7 @@ class Store:
                       "updated_at=? WHERE event_id=? AND status IN ('dead','failed')", (now(), event_id)) == 1
 
     def events(self, status: str | None = None, limit: int = 100) -> list[dict]:
-        sql, args = "SELECT event_id,hook_event_id,source,awb,status,attempts,last_error,conv_id,next_attempt_at,received_at,updated_at FROM ingest_events", ()
+        sql, args = "SELECT event_id,hook_event_id,ndr_key,source,awb,status,attempts,last_error,conv_id,next_attempt_at,received_at,updated_at FROM ingest_events", ()
         if status:
             sql, args = sql + " WHERE status=?", (status,)
         return self.q(sql + " ORDER BY received_at DESC LIMIT ?", (*args, limit))

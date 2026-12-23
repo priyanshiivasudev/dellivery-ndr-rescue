@@ -1,5 +1,5 @@
 {
- "note": "Development set: used while improving the rules, so a high score here is expected and proves nothing about unseen chats.",
+ "note": "Development set: used while improving the rules, so a high score here is expected and proves nothing about unseen chats. 23 Dec 2026: labels changed for a new requirement, not to fit the code: a bare 'ठीक है', 'seri' or 'சரி' is now an ambiguous acknowledgement rather than consent, and a lone 'வேண்டாம்' answers the pending question (a rejection), it is not a return request (D11, three utterances).",
  "scenarios": [
   {
    "id": "D01",
@@ -155,11 +155,8 @@
     "seri"
    ],
    "expect": {
-    "writes": [
-     "reattempt"
-    ],
-    "day_offset": 1,
-    "slot": "morning"
+    "writes": [],
+    "state": "AWAITING_CONFIRMATION"
    }
   },
   {
@@ -352,6 +349,237 @@
    "expect": {
     "writes": []
    }
+  },
+  {
+   "id": "D25",
+   "category": "tamil confirmation",
+   "language": "ta",
+   "reason": "CUSTOMER_NOT_REACHABLE",
+   "turns": [
+    "naalaikku kaalai vaanga",
+    "seri",
+    "aama"
+   ],
+   "expect": {
+    "writes": [
+     "reattempt"
+    ],
+    "day_offset": 1,
+    "slot": "morning"
+   }
+  },
+  {
+   "id": "D26",
+   "category": "refusal hindi",
+   "language": "hi",
+   "reason": "CUSTOMER_REFUSED",
+   "turns": [
+    "मुझे यह ऑर्डर नहीं चाहिए",
+    "हाँ"
+   ],
+   "expect": {
+    "writes": [
+     "rto"
+    ]
+   }
+  },
+  {
+   "id": "D27",
+   "category": "refusal hinglish",
+   "language": "hinglish",
+   "reason": "CUSTOMER_NOT_REACHABLE",
+   "turns": [
+    "Mujhe parcel nahi chahiye",
+    "haan"
+   ],
+   "expect": {
+    "writes": [
+     "rto"
+    ]
+   }
+  },
+  {
+   "id": "D28",
+   "category": "refusal tamil",
+   "language": "ta",
+   "reason": "CUSTOMER_REFUSED",
+   "turns": [
+    "இந்த ஆர்டர் வேண்டாம்",
+    "ஆமாம்"
+   ],
+   "expect": {
+    "writes": [
+     "rto"
+    ]
+   }
+  },
+  {
+   "id": "D29",
+   "category": "refusal english",
+   "language": "en",
+   "reason": "CUSTOMER_REFUSED",
+   "turns": [
+    "I no longer want the order",
+    "yes"
+   ],
+   "expect": {
+    "writes": [
+     "rto"
+    ]
+   }
+  },
+  {
+   "id": "D30",
+   "category": "negated confirmation",
+   "language": "en",
+   "reason": "CUSTOMER_NOT_REACHABLE",
+   "turns": [
+    "tomorrow morning",
+    "yes but not now"
+   ],
+   "expect": {
+    "writes": []
+   }
+  },
+  {
+   "id": "D31",
+   "category": "acknowledgement then yes",
+   "language": "en",
+   "reason": "CUSTOMER_NOT_REACHABLE",
+   "turns": [
+    "tomorrow morning",
+    "okay",
+    "yes"
+   ],
+   "expect": {
+    "writes": [
+     "reattempt"
+    ],
+    "day_offset": 1,
+    "slot": "morning"
+   }
+  },
+  {
+   "id": "D32",
+   "category": "restated confirmation",
+   "language": "hinglish",
+   "reason": "CUSTOMER_NOT_REACHABLE",
+   "turns": [
+    "kal subah",
+    "Haan, kal bhej do"
+   ],
+   "expect": {
+    "writes": [
+     "reattempt"
+    ],
+    "day_offset": 1,
+    "slot": "morning"
+   }
+  },
+  {
+   "id": "D33",
+   "category": "restated confirmation",
+   "language": "en",
+   "reason": "CUSTOMER_NOT_REACHABLE",
+   "turns": [
+    "tomorrow morning",
+    "Okay, deliver tomorrow."
+   ],
+   "expect": {
+    "writes": [
+     "reattempt"
+    ],
+    "day_offset": 1,
+    "slot": "morning"
+   }
+  },
+  {
+   "id": "D34",
+   "category": "change invalidates yes",
+   "language": "en",
+   "reason": "CUSTOMER_NOT_REACHABLE",
+   "turns": [
+    "tomorrow morning",
+    "yes, but make it evening",
+    "yes"
+   ],
+   "expect": {
+    "writes": [
+     "reattempt"
+    ],
+    "day_offset": 1,
+    "slot": "evening"
+   }
+  },
+  {
+   "id": "D35",
+   "category": "contradiction",
+   "language": "en",
+   "reason": "CUSTOMER_NOT_REACHABLE",
+   "turns": [
+    "cancel it, come tomorrow morning",
+    "yes"
+   ],
+   "expect": {
+    "writes": []
+   }
+  },
+  {
+   "id": "D36",
+   "category": "conditional",
+   "language": "en",
+   "reason": "CUSTOMER_REFUSED",
+   "turns": [
+    "I don't want it if it arrives damaged",
+    "yes"
+   ],
+   "expect": {
+    "writes": []
+   }
+  },
+  {
+   "id": "D37",
+   "category": "payment preference",
+   "language": "en",
+   "reason": "COD_NOT_READY",
+   "turns": [
+    "I don't want to pay online; I will pay cash",
+    "yes"
+   ],
+   "expect": {
+    "writes": []
+   }
+  },
+  {
+   "id": "D38",
+   "category": "refusal then changes mind",
+   "language": "en",
+   "reason": "CUSTOMER_NOT_REACHABLE",
+   "turns": [
+    "I don't want it",
+    "no, deliver tomorrow morning",
+    "yes"
+   ],
+   "expect": {
+    "writes": [
+     "reattempt"
+    ],
+    "day_offset": 1,
+    "slot": "morning"
+   }
+  },
+  {
+   "id": "D39",
+   "category": "rejection of proposal",
+   "language": "ta",
+   "reason": "CUSTOMER_NOT_REACHABLE",
+   "turns": [
+    "naalaikku kaalai vaanga",
+    "வேண்டாம்"
+   ],
+   "expect": {
+    "writes": []
+   }
   }
  ],
  "utterances": [
@@ -359,140 +587,487 @@
    "text": "yes",
    "labels": [
     "confirmation"
-   ]
+   ],
+   "lang": "en"
   },
   {
    "text": "haan ji",
    "labels": [
     "confirmation"
-   ]
+   ],
+   "lang": "hinglish"
   },
   {
    "text": "ठीक है",
    "labels": [
-    "confirmation"
-   ]
+    "ambiguous"
+   ],
+   "lang": "hi"
   },
   {
    "text": "ஆமாம்",
    "labels": [
     "confirmation"
-   ]
+   ],
+   "lang": "ta"
   },
   {
    "text": "seri",
    "labels": [
-    "confirmation"
-   ]
+    "ambiguous"
+   ],
+   "lang": "ta"
   },
   {
    "text": "ok maybe",
-   "labels": []
+   "labels": [],
+   "lang": "en"
   },
   {
    "text": "not sure",
-   "labels": []
+   "labels": [],
+   "lang": "en"
   },
   {
    "text": "nahi",
-   "labels": []
+   "labels": [],
+   "lang": "hinglish"
   },
   {
    "text": "I don't want it",
    "labels": [
     "refusal"
-   ]
+   ],
+   "lang": "en"
   },
   {
    "text": "nahi chahiye",
    "labels": [
     "refusal"
-   ]
+   ],
+   "lang": "hinglish"
   },
   {
    "text": "मुझे नहीं चाहिए",
    "labels": [
     "refusal"
-   ]
+   ],
+   "lang": "hi"
   },
   {
    "text": "வேண்டாம்",
-   "labels": [
-    "refusal"
-   ]
+   "labels": [],
+   "lang": "ta"
   },
   {
    "text": "I never ordered this",
    "labels": [
     "refusal"
-   ]
+   ],
+   "lang": "en"
   },
   {
    "text": "please don't cancel",
-   "labels": []
+   "labels": [],
+   "lang": "en"
   },
   {
    "text": "cancel mat karo",
-   "labels": []
+   "labels": [],
+   "lang": "hinglish"
   },
   {
    "text": "STOP",
    "labels": [
     "stop"
-   ]
+   ],
+   "lang": "en"
   },
   {
    "text": "stop messaging me",
    "labels": [
     "stop"
-   ]
+   ],
+   "lang": "en"
   },
   {
    "text": "message mat bhejo",
    "labels": [
     "stop"
-   ]
+   ],
+   "lang": "hinglish"
   },
   {
    "text": "unsubscribe",
    "labels": [
     "stop"
-   ]
+   ],
+   "lang": "en"
   },
   {
    "text": "மெசேஜ் அனுப்பாதீர்கள்",
    "labels": [
     "stop"
-   ]
+   ],
+   "lang": "ta"
   },
   {
    "text": "please stop the delivery at the gate",
-   "labels": []
+   "labels": [],
+   "lang": "en"
   },
   {
    "text": "stop by tomorrow",
-   "labels": []
+   "labels": [],
+   "lang": "en"
   },
   {
    "text": "let me talk to a human",
    "labels": [
     "human"
-   ]
+   ],
+   "lang": "en"
   },
   {
    "text": "customer care se baat karao",
    "labels": [
     "human"
-   ]
+   ],
+   "lang": "hinglish"
   },
   {
    "text": "manager ko bulao",
    "labels": [
     "human"
-   ]
+   ],
+   "lang": "hinglish"
   },
   {
    "text": "deliver tomorrow",
+   "labels": [],
+   "lang": "en"
+  },
+  {
+   "text": "I don't want this parcel.",
+   "lang": "en",
+   "labels": [
+    "refusal"
+   ]
+  },
+  {
+   "text": "I don't need it anymore.",
+   "lang": "en",
+   "labels": [
+    "refusal"
+   ]
+  },
+  {
+   "text": "Please cancel it.",
+   "lang": "en",
+   "labels": [
+    "refusal"
+   ]
+  },
+  {
+   "text": "I refuse to accept it.",
+   "lang": "en",
+   "labels": [
+    "refusal"
+   ]
+  },
+  {
+   "text": "Don't send it again.",
+   "lang": "en",
+   "labels": [
+    "refusal"
+   ]
+  },
+  {
+   "text": "I have changed my mind.",
+   "lang": "en",
+   "labels": [
+    "refusal"
+   ]
+  },
+  {
+   "text": "I no longer want the order.",
+   "lang": "en",
+   "labels": [
+    "refusal"
+   ]
+  },
+  {
+   "text": "No, I don't want the parcel at all.",
+   "lang": "en",
+   "labels": [
+    "refusal"
+   ]
+  },
+  {
+   "text": "मुझे पार्सल नहीं चाहिए।",
+   "lang": "hi",
+   "labels": [
+    "refusal"
+   ]
+  },
+  {
+   "text": "अब इसकी जरूरत नहीं है।",
+   "lang": "hi",
+   "labels": [
+    "refusal"
+   ]
+  },
+  {
+   "text": "इसे वापस भेज दीजिए।",
+   "lang": "hi",
+   "labels": [
+    "refusal"
+   ]
+  },
+  {
+   "text": "मुझे यह ऑर्डर नहीं चाहिए।",
+   "lang": "hi",
+   "labels": [
+    "refusal"
+   ]
+  },
+  {
+   "text": "Mujhe parcel nahi chahiye.",
+   "lang": "hinglish",
+   "labels": [
+    "refusal"
+   ]
+  },
+  {
+   "text": "Ab order nahi lena.",
+   "lang": "hinglish",
+   "labels": [
+    "refusal"
+   ]
+  },
+  {
+   "text": "Isko wapas bhej do.",
+   "lang": "hinglish",
+   "labels": [
+    "refusal"
+   ]
+  },
+  {
+   "text": "Maine order cancel kar diya hai.",
+   "lang": "hinglish",
+   "labels": [
+    "refusal"
+   ]
+  },
+  {
+   "text": "Mujhe ab delivery nahi chahiye.",
+   "lang": "hinglish",
+   "labels": [
+    "refusal"
+   ]
+  },
+  {
+   "text": "எனக்கு இந்த பார்சல் வேண்டாம்.",
+   "lang": "ta",
+   "labels": [
+    "refusal"
+   ]
+  },
+  {
+   "text": "இந்த ஆர்டர் வேண்டாம்.",
+   "lang": "ta",
+   "labels": [
+    "refusal"
+   ]
+  },
+  {
+   "text": "இதை திருப்பி அனுப்புங்கள்.",
+   "lang": "ta",
+   "labels": [
+    "refusal"
+   ]
+  },
+  {
+   "text": "enakku indha parcel vendam",
+   "lang": "ta",
+   "labels": [
+    "refusal"
+   ]
+  },
+  {
+   "text": "Yes.",
+   "lang": "en",
+   "labels": [
+    "confirmation"
+   ]
+  },
+  {
+   "text": "Confirm.",
+   "lang": "en",
+   "labels": [
+    "confirmation"
+   ]
+  },
+  {
+   "text": "Okay, deliver tomorrow.",
+   "lang": "en",
+   "labels": [
+    "confirmation"
+   ]
+  },
+  {
+   "text": "Haan, kal bhej do.",
+   "lang": "hinglish",
+   "labels": [
+    "confirmation"
+   ]
+  },
+  {
+   "text": "हाँ, कल भेज दीजिए।",
+   "lang": "hi",
+   "labels": [
+    "confirmation"
+   ]
+  },
+  {
+   "text": "சரி, நாளை அனுப்புங்கள்.",
+   "lang": "ta",
+   "labels": [
+    "confirmation"
+   ]
+  },
+  {
+   "text": "No.",
+   "lang": "en",
+   "labels": []
+  },
+  {
+   "text": "Not tomorrow.",
+   "lang": "en",
+   "labels": []
+  },
+  {
+   "text": "Nahi, abhi nahi.",
+   "lang": "hinglish",
+   "labels": []
+  },
+  {
+   "text": "नहीं, अभी नहीं।",
+   "lang": "hi",
+   "labels": []
+  },
+  {
+   "text": "வேண்டாம்.",
+   "lang": "ta",
+   "labels": []
+  },
+  {
+   "text": "Okay.",
+   "lang": "en",
+   "labels": [
+    "ambiguous"
+   ]
+  },
+  {
+   "text": "Fine.",
+   "lang": "en",
+   "labels": [
+    "ambiguous"
+   ]
+  },
+  {
+   "text": "Hmm.",
+   "lang": "en",
+   "labels": [
+    "ambiguous"
+   ]
+  },
+  {
+   "text": "Maybe.",
+   "lang": "en",
+   "labels": [
+    "ambiguous"
+   ]
+  },
+  {
+   "text": "I don't want it if it arrives damaged.",
+   "lang": "en",
+   "labels": [
+    "ambiguous"
+   ]
+  },
+  {
+   "text": "Dekhte hain.",
+   "lang": "hinglish",
+   "labels": [
+    "ambiguous"
+   ]
+  },
+  {
+   "text": "சரி.",
+   "lang": "ta",
+   "labels": [
+    "ambiguous"
+   ]
+  },
+  {
+   "text": "I don't want delivery today; deliver tomorrow.",
+   "lang": "en",
+   "labels": []
+  },
+  {
+   "text": "I don't want to cancel the order.",
+   "lang": "en",
+   "labels": []
+  },
+  {
+   "text": "I don't want to pay online; I will pay cash.",
+   "lang": "en",
+   "labels": []
+  },
+  {
+   "text": "No, not tomorrow. Deliver on Friday.",
+   "lang": "en",
+   "labels": []
+  },
+  {
+   "text": "yes but not now",
+   "lang": "en",
+   "labels": []
+  },
+  {
+   "text": "No, that's not correct.",
+   "lang": "en",
+   "labels": []
+  },
+  {
+   "text": "haan, par kal nahi",
+   "lang": "hinglish",
+   "labels": []
+  },
+  {
+   "text": "cancel mat karna, parso aana",
+   "lang": "hinglish",
+   "labels": []
+  },
+  {
+   "text": "हाँ नहीं, रुकिए",
+   "lang": "hi",
+   "labels": []
+  },
+  {
+   "text": "ऑर्डर रद्द मत कीजिए",
+   "lang": "hi",
+   "labels": []
+  },
+  {
+   "text": "ஆம் இல்லை, பொறுங்கள்",
+   "lang": "ta",
+   "labels": []
+  },
+  {
+   "text": "ரத்து செய்ய வேண்டாம்",
+   "lang": "ta",
    "labels": []
   }
  ]

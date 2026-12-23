@@ -16,6 +16,7 @@ from . import i18n as I
 from . import nlu as N
 from .config import Settings, brand_config
 from .db import Store, TERMINAL, key_hash, customer_hash, encrypt, now
+from .identity import canonical_key, identity, same_ndr
 from .llm import LLMNLU
 from .pii import known_fragments, mask_phone
 from .tms import TMSError, TMSUnavailable
@@ -28,6 +29,9 @@ WORKFLOW_BY_REASON = {"CUSTOMER_NOT_REACHABLE": "reschedule", "FUTURE_DELIVERY_R
                       "COD_NOT_READY": "prepaid", "CUSTOMER_REFUSED": "refusal"}
 HUMAN_REVIEW = "human_review"  # workflow for reason codes we have no safe automated flow for
 ACTIONABLE = {"RESCHEDULE_REQUEST", "ADDRESS_CORRECTION", "LANDMARK_PROVIDED", "PINCODE_PROVIDED", "SWITCH_TO_PREPAID", "REFUSAL", "NOT_ORDERED"}
+# which actionable intents merely restate each pending action (anything else in the message means: do not execute yet)
+MATCHES = {"reattempt": {"RESCHEDULE_REQUEST"}, "address": {"ADDRESS_CORRECTION", "LANDMARK_PROVIDED", "PINCODE_PROVIDED"},
+           "prepaid": {"SWITCH_TO_PREPAID"}, "rto": {"REFUSAL", "NOT_ORDERED"}}
 ACTIVE = {"CONTACTED", "AWAITING_RESPONSE", "COLLECTING_INFORMATION", "AWAITING_CONFIRMATION"}
 LANG_MAP = {"en": "en", "english": "en", "hi": "hi", "hindi": "hi", "ta": "ta", "tamil": "ta", "hinglish": "hinglish", "hi-latn": "hinglish"}
 OUTCOME_FOR = {"reattempt": "reattempt_scheduled", "address": "address_updated", "prepaid": "switched_to_prepaid", "rto": "rto_confirmed"}
@@ -115,39 +119,39 @@ class Agent:
             raise NotFound(awb)
         return ndr, ship
 
-    def start(self, awb: str, api_key: str, source: str = "eval", ndr_id: str | None = None,
-              dedupe: bool = False) -> tuple[str, list[str]]:
+    def start(self, awb: str, api_key: str, source: str = "eval", dedupe: bool = False) -> tuple[str, list[str]]:
         """Idempotent per (awb, TMS key). Safe to call again after a crash: a conversation that was created but never
         reached the customer is completed; one that was already contacted is returned unchanged (no second message).
 
         `dedupe` is set by NDR ingestion: an NDR that already has a conversation (open or finished) is never started
-        twice, and a genuinely newer NDR for the same shipment supersedes the older open conversation."""
+        twice, and a genuinely newer NDR for the same shipment supersedes the older open conversation. The NDR is
+        identified from the TMS record, so it does not matter which channel announced it (see app/identity.py)."""
         kh = key_hash(api_key)
         with self._lock(f"{kh}:{awb}", "start"):
-            if dedupe and ndr_id:
-                seen = self._conversation_for_ndr(ndr_id, kh)
-                if seen and seen["state"] in TERMINAL:
-                    self.store.event(seen["id"], awb, "duplicate_ndr_ignored", source=source)
-                    return seen["id"], []
             existing = self.store.active_for(awb, kh)
-            if existing and dedupe and ndr_id and existing.get("ndr_id") and existing["ndr_id"] != ndr_id:
-                if (self._fetch(awb, api_key)[0].get("ndr_id")) == ndr_id:
-                    self._supersede(existing, ndr_id)
+            record = None
+            if dedupe:
+                record = self._fetch(awb, api_key)
+                known, certain = self._conversation_for_ndr(awb, kh, record[0])
+                if known and known["state"] in TERMINAL:
+                    self.store.event(known["id"], awb, "duplicate_ndr_ignored", source=source)
+                    if not certain:
+                        self._flag_uncertain_repeat(known)
+                    return known["id"], []
+                if existing and not known:
+                    self._supersede(existing, record[0].get("ndr_id"))
                     existing = None
+                elif known:
+                    existing = known
             if existing:
                 said = [m["text"] for m in self.store.messages(existing["id"]) if m["role"] == "agent"]
                 if existing["state"] in ("INITIALIZED", "CONTACTED") and not said and not existing["human_owner"]:
-                    ndr, ship = self._fetch(awb, api_key)  # crashed between creation and the opening message
-                    self.store.event(existing["id"], awb, "start_resumed", source=source)
-                    return existing["id"], self._begin(existing, ndr, ship)
+                    ndr, ship = record or self._fetch(awb, api_key)
+                    said = self._begin(existing, ndr, ship)
+                    return existing["id"], said[:1]
                 self.store.event(existing["id"], awb, "duplicate_start_ignored", source=source)
                 return existing["id"], said[:1]
-            ndr, ship = self._fetch(awb, api_key)
-            if dedupe and ndr.get("ndr_id"):
-                seen = self._conversation_for_ndr(ndr["ndr_id"], kh)
-                if seen:
-                    self.store.event(seen["id"], awb, "duplicate_ndr_ignored", source=source)
-                    return seen["id"], []
+            ndr, ship = record or self._fetch(awb, api_key)
             cust = ndr.get("customer") or {}
             lang = LANG_MAP.get(str(cust.get("preferred_language") or "").lower())
             addr = ndr.get("address") or {}
@@ -161,14 +165,36 @@ class Agent:
                 awb=awb, ndr_id=ndr.get("ndr_id"), brand=ndr.get("brand"), reason_code=code, remark=ndr.get("courier_remark"),
                 workflow=wf or HUMAN_REVIEW, language=lang, customer_first_name=(cust.get("name") or "").split(" ")[0] or "there",
                 phone_masked=mask_phone(cust.get("phone")), city=addr.get("city"), item=item, key_enc=encrypt(api_key), key_hash=kh,
-                shipment_ctx=ctx, source=source, state="INITIALIZED", entities={}, pending={}, customer_hash=customer_hash(cust.get("phone")))
+                shipment_ctx=ctx, source=source, state="INITIALIZED", entities={}, pending={}, customer_hash=customer_hash(cust.get("phone")),
+                ndr_ident=identity(ndr), ndr_key=canonical_key(awb, ndr) if dedupe else None)
             conv = self.store.get(cid)
             self.store.event(cid, awb, "conversation_started", reason=code, workflow=wf or HUMAN_REVIEW, source=source,
                              tms_status=ship.get("status"))
             return cid, self._begin(conv, ndr, ship)
 
-    def _conversation_for_ndr(self, ndr_id: str, kh: str) -> dict | None:
-        return self.store.one("SELECT * FROM conversations WHERE ndr_id=? AND key_hash=? ORDER BY created_at DESC LIMIT 1", (ndr_id, kh))
+    def _conversation_for_ndr(self, awb: str, kh: str, ndr: dict) -> tuple[dict | None, bool]:
+        """(the conversation already handling this NDR, whether the identifiers prove it). When identifiers cannot
+        tell, the same courier reason and remark is treated as the same NDR: a second unwanted message is worse."""
+        ident, key = identity(ndr), canonical_key(awb, ndr)
+        rows = self.store.q("SELECT * FROM conversations WHERE awb=? AND key_hash=? ORDER BY created_at DESC", (awb, kh))
+        unsure = None
+        for row in rows:
+            old = row.get("ndr_ident") or identity({"ndr_id": row.get("ndr_id")})
+            verdict = same_ndr(ident, old)
+            if verdict:
+                return row, True
+            if verdict is None and unsure is None:
+                code, _ = self._reason(ndr.get("reason_code"))
+                if row.get("ndr_key") == key or (row.get("reason_code") == code and row.get("remark") == ndr.get("courier_remark")):
+                    unsure = row
+        return unsure, False
+
+    def _flag_uncertain_repeat(self, conv: dict) -> None:
+        """Nobody can tell whether this is a redelivery or a new attempt: do not contact, ask the desk to look."""
+        if not self.store.one("SELECT 1 AS x FROM escalations WHERE conv_id=? AND reason='unidentified_repeat_ndr'", (conv["id"],)):
+            self.store.add_escalation(conv["id"], conv["awb"], "unidentified_repeat_ndr", False,
+                                      {"note": "an NDR without usable identifiers repeated; check whether it is a new attempt"})
+            self.store.event(conv["id"], conv["awb"], "escalated", reason="unidentified_repeat_ndr", blocking=False)
 
     def _supersede(self, conv: dict, new_ndr_id: str) -> None:
         with self._lock(conv["id"]):
@@ -319,6 +345,8 @@ class Agent:
             return
         if "HUMAN_REQUEST" in names:
             return self._escalate(conv, "customer_requested_human", out)
+        if "UNCLEAR_REFUSAL" in names and conv["state"] not in ("REFUSED", "CLOSED"):
+            return self._clarify_refusal(conv, out)
         if "COMPLAINT" in names and not (names & ACTIONABLE):
             return self._escalate(conv, "customer_complaint", out)
         actionable = names & ACTIONABLE
@@ -345,19 +373,45 @@ class Agent:
             return self._collect(conv, n, names, out)
         if "DISCOUNT_REQUEST" in names:
             return self._say(conv, [self._no_promise(conv)], out)
-        if names & {"CONFIRMATION", "UNRELATED_QUERY", "CLARIFICATION", "REJECTION"} or not names:
+        if names & {"CONFIRMATION", "ACKNOWLEDGEMENT", "UNRELATED_QUERY", "CLARIFICATION", "REJECTION"} or not names:
             if state == "RESOLVED" and "CONFIRMATION" in names:
                 return self._say(conv, [self._tx(conv, "already_done")], out)
             if state == "RESOLVED":
                 return self._say(conv, [self._tx(conv, "already_done")], out)
 
+    def _clarify_refusal(self, conv: dict, out: list[str]) -> None:
+        """A conditional or self-contradicting refusal: drop whatever was pending and ask. Nothing is written."""
+        self._u(conv, pending={}, misunderstood=conv["misunderstood"] + 1)
+        self._state(conv, "COLLECTING_INFORMATION")
+        if conv["misunderstood"] >= 3:
+            return self._escalate(conv, "repeated_misunderstanding", out)
+        self._say(conv, [self._tx(conv, "clarify_refusal")], out)
+
     # ------------------------------------------------------------------ confirmation step
+    def _confirmed(self, pend: dict, n: N.NLU, names: set) -> bool:
+        """True only for explicit consent to exactly the pending action and its parameters. An acknowledgement counts
+        only when the same message restates what is pending ("ok, deliver tomorrow")."""
+        action, ents = pend["action"], n.entities
+        if (names & ACTIONABLE) - MATCHES[action] or self._conflicts(pend, ents, self.tools.today()):
+            return False
+        if "REJECTION" in names or (action != "rto" and names & {"REFUSAL", "NOT_ORDERED"}):
+            return False
+        restated = {"reattempt": bool({"slot", "date_offset", "date_iso"} & ents.keys()),
+                    "address": bool({"line1", "pincode"} & ents.keys()), "prepaid": "SWITCH_TO_PREPAID" in names, "rto": False}
+        return "CONFIRMATION" in names or ("ACKNOWLEDGEMENT" in names and restated[action])
+
     def _confirmation_step(self, conv: dict, n: N.NLU, names: set, out: list[str]) -> None:
         pend = conv["pending"]
-        ents = n.entities
-        wants_change = self._conflicts(pend, ents)
-        if "CONFIRMATION" in names and not wants_change and not (names & {"REFUSAL", "NOT_ORDERED", "REJECTION"}):
+        if self._confirmed(pend, n, names):
             return self._execute(conv, out)
+        wants_change = self._conflicts(pend, n.entities, self.tools.today())
+        if "COD_PREFERRED" in names and pend["action"] == "prepaid" and not names & ACTIONABLE:
+            self._u(conv, pending={}, misunderstood=0)
+            self._state(conv, "COLLECTING_INFORMATION")
+            return self._say(conv, [self._tx(conv, "cod_kept")], out)
+        if pend["action"] == "rto" and names & {"REFUSAL", "NOT_ORDERED"} and not wants_change:
+            # refusing again is not a new request: ask for the one word needed, and hand over after three tries
+            return self._misunderstood(conv, out, self._confirm_prompt(conv), prefix_key="need_yes_no")
         if "REJECTION" in names and not wants_change and not (names & {"REFUSAL", "NOT_ORDERED"}):
             self._u(conv, pending={}, misunderstood=0)
             if pend["action"] == "address":
@@ -373,16 +427,21 @@ class Agent:
             return self._collect(conv, n, names, out)
         if "DISCOUNT_REQUEST" in names:
             return self._say(conv, [self._no_promise(conv, confirm=True)], out)
-        return self._misunderstood(conv, out, self._confirm_prompt(conv), prefix_key="need_yes_no")
+        return self._misunderstood(conv, out, self._confirm_prompt(conv), prefix_key="not_confirmed_yet")
 
     @staticmethod
-    def _conflicts(pend: dict, ents: dict) -> bool:
+    def _conflicts(pend: dict, ents: dict, today: dt.date) -> bool:
+        """Does the message ask for something different from what is pending? Then the old proposal is void."""
         p = pend.get("params", {})
         if pend["action"] == "reattempt":
             if "slot" in ents and ents["slot"] != p.get("slot"):
                 return True
-            if "date_offset" in ents or "date_iso" in ents:
-                return True  # re-resolved by _collect; equal values simply re-confirm
+            if "far" in ents:
+                return True
+            if "date_iso" in ents and ents["date_iso"] != p.get("date"):
+                return True
+            if "date_offset" in ents and not ents.get("date_weak") and (today + timedelta(days=ents["date_offset"])).isoformat() != p.get("date"):
+                return True
         if pend["action"] == "address":
             for k in ("line1", "landmark", "pincode"):
                 if k in ents and ents[k] != p.get(k):
@@ -423,6 +482,10 @@ class Agent:
             if wf not in ("reschedule",):
                 self._u(conv, workflow="reschedule")
             return self._collect_reschedule(conv, n, out, prefix)
+        if "COD_PREFERRED" in names and wf == "prepaid" and not names & ACTIONABLE:
+            return self._say(conv, prefix + [self._tx(conv, "cod_kept")], out)
+        if "ACKNOWLEDGEMENT" in names and not names & ACTIONABLE:  # "ok" to an open question authorises nothing
+            return self._misunderstood(conv, out, self._reask(conv), prefix_key="not_confirmed_yet", prefix=prefix)
         if "CONFIRMATION" in names:  # bare yes to our opening offer
             if wf == "prepaid":
                 return self._propose(conv, "prepaid", {}, out, prefix)
@@ -487,6 +550,7 @@ class Agent:
         pend = conv["pending"]
         a, prm = pend["action"], pend.get("params", {})
         self.store.event(cid, conv["awb"], "customer_confirmed", action=a)
+        self._u(conv, pending={**pend, "confirmed": True})  # only a confirmed action may ever be retried by the desk
         if a == "rto" and brand_config(conv.get("brand") or "").get("rto_requires_ops_review"):
             # business rule: this brand wants a human to approve every return before the TMS is touched
             self.tools.call("record_refusal", cid, reason=prm["reason"])
@@ -791,6 +855,10 @@ class Agent:
                 except (ToolUnavailable, ToolRejected, TMSUnavailable, TMSError):
                     raise ToolRejected("CANNOT_VERIFY", "TMS unreachable: cannot tell whether the previous action was applied; try again shortly")
             new = prior if prior and prior not in ("ESCALATED", "OPTED_OUT", "EXECUTING_ACTION", "VERIFYING_ACTION", "INITIALIZED") else "AWAITING_RESPONSE"
+            if pend.get("action") and not in_flight:
+                # the operator may have asked other questions since: a later "yes" must not execute the old proposal
+                self._u(conv, pending={})
+                new = "COLLECTING_INFORMATION" if new == "AWAITING_CONFIRMATION" else new
             self._u(conv, human_owner=None, state=new)
             self.store.close_escalations(cid, user)
             self.store.event(cid, conv["awb"], "automation_resumed", by=user, state=new, reconciled=in_flight)
@@ -822,7 +890,8 @@ class Agent:
         """Re-run the customer-confirmed pending action (same idempotency key, verified before and after)."""
         with self._lock(cid):
             conv = self.store.get(cid)
-            if not conv or not (conv["pending"] or {}).get("action"):
+            pend = (conv or {}).get("pending") or {}
+            if not pend.get("action") or not pend.get("confirmed"):
                 raise ToolRejected("NOTHING_PENDING", "no confirmed action to retry")
             out: list[str] = []
             if conv["opted_out"]:

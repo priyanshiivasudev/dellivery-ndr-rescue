@@ -21,10 +21,10 @@ cp .env.example .env                       # APP_ENV=development is already set 
 set -a; . ./.env; set +a
 .venv/bin/uvicorn app.api:get_app --factory --port 8000
 # console: http://localhost:8000/console   (open while no OPS_*_TOKEN is set, development only)
-.venv/bin/pytest -q                                              # 238 tests, no network, no keys
+.venv/bin/pytest -q                                              # 331 tests, no network, no keys
 TEST_DATABASE_URL=postgresql://... .venv/bin/pytest -q          # same suite on PostgreSQL (one SQLite-only test is skipped)
 .venv/bin/python eval/run_eval.py --pack pilot_pack              # deterministic 300-chat eval (unzip the pilot pack first)
-.venv/bin/python eval/run_scenarios.py --set holdout             # adversarial scenarios + labelled utterances
+.venv/bin/python eval/run_scenarios.py --set holdout_v2          # scenarios + labelled utterances, with confusion matrices
 .venv/bin/python eval/live_llm_eval.py                           # LIVE-LLM eval (needs LLM_* in env or .env; exits 2 if unset)
 .venv/bin/python eval/live_llm_eval.py --mock                    # offline plumbing check of that harness (not a provider test)
 ```
@@ -56,7 +56,15 @@ Do **not** change `SECRET_KEY` later: stored TMS keys are encrypted with it. The
 ### Event ingestion and polling
 Webhook and poller share one lifecycle (`app/ingest.py`, table `ingest_events`): `received → processing → processed`, or `failed` (retried with backoff, at most `EVENT_MAX_ATTEMPTS`) and finally `dead` (visible in the console; an admin retries with `POST /api/ops/events/{id}/retry`). Claiming is one atomic UPDATE; a crashed worker's lock expires after `EVENT_STALE_SECONDS`.
 
-**NDR identity** is the same on every channel: (1) `ndr_id`; else (2) the webhook's `event_id`; else (3) AWB + attempt number / time / reason. The webhook's own id is kept in `hook_event_id` for audit. When a conversation is about to start, the `ndr_id` reported by the TMS is checked again, so a webhook without identifiers cannot re-contact a customer for an NDR already handled. A *newer* `ndr_id` for the same AWB closes the older open conversation (`superseded_by_new_ndr`) and starts a new one. Limitation: if the TMS sends neither an `ndr_id` nor anything that differs between attempts, two attempts of one shipment cannot be told apart. The console's manual ingest follows the same rules; the eval hooks do not, so an evaluator can start a finished shipment again.
+**NDR identity** (`app/identity.py`) is compared field by field, so it does not matter which channel, or how many fields, a delivery brings:
+
+1. `ndr_id`, when both sides have it: equal is the same NDR, different is a different one.
+2. Otherwise `attempt_no` and `attempted_at` (the only attempt fields the TMS provides): every field both sides have must agree, and at least one must be shared.
+3. Otherwise unknown. The same courier reason and remark is then treated as a repeat: **no second contact**, and the desk gets a non-blocking `unidentified_repeat_ndr` flag. A different reason or remark is treated as a new NDR.
+
+The webhook's `event_id` identifies a *delivery*, not an NDR: it is kept in `hook_event_id` (later ids go to the timeline) and names the row only when the payload has none of the fields above. When a conversation is about to start, identity is taken from the **TMS record**, stored as `conversations.ndr_key`, and protected by a unique index per tenant; a per-shipment database lease serialises concurrent webhook and poll. A genuinely newer NDR closes the older open conversation (`superseded_by_new_ndr`). Rows from older versions keep working (columns and index are added on start). The console's manual ingest follows the same rules; the eval hooks do not, so an evaluator can start a finished shipment again.
+
+Limits: a delivery carrying only an `event_id` gets its own row (processed, pointing at the same conversation). If the TMS reused an `attempt_no` without `ndr_id` or `attempted_at`, two attempts would look like one. A stale webhook for an old attempt resolves to the TMS's current NDR.
 
 `POLL_ENABLED` stays `false` by default. To enable: set `TMS_API_KEY` and `POLL_ENABLED=true`.
 
@@ -67,6 +75,8 @@ Webhook and poller share one lifecycle (`app/ingest.py`, table `ingest_events`):
 ## How it works
 | Module | Responsibility |
 |---|---|
+| `app/identity.py` | One identity for one NDR across webhook, polling and console |
+| `app/intent.py` | Refusal and confirmation rules (the two intents that can cause a write) |
 | `app/opsview.py` | Brand-scoped metrics, console list filters and the urgent queue |
 | `app/tms.py` | TMS client: per-key sliding-window limiter (28/min vs the 30 limit), exponential backoff with jitter, `Retry-After`, pagination, timeouts. Writes carry an **Idempotency-Key** and are retried only with that same key; an unknown outcome raises `TMSAmbiguousWrite` |
 | `app/tools.py` | The only way anything changes the world. Allowlisted tools, pydantic-validated arguments, brand `allowed_actions` gate. Writes are persisted (`tool_runs`) **before** the call, pre-checked against fresh TMS state (skip if already done; refuse if RTO, delivered, opted out, or **changed outside this chat**), executed, **verified** from the response (read back if replayed or incomplete), and reconciled by read-back after ambiguous failures |
@@ -90,6 +100,7 @@ Flow rule: **NLU → workflow decision → backend validation → explicit custo
 * **Webhook:** `POST /api/webhooks/tms` requires `X-Webhook-Secret` (constant-time compare). With no `WEBHOOK_SECRET` configured it answers 503 in production and is open only when `APP_ENV=development`.
 * **Startup validation (`validate_settings`):** production refuses to start with a missing/short/default `SECRET_KEY`, no admin ops token, short tokens, a bad `LLM_PROVIDER`, an LLM key without a model, or a non-https LLM URL.
 * **PII:** names, phones (including spaced forms), emails, addresses, pincodes, AWBs, conversation ids and key-like strings are masked in LLM prompts and log records, including tracebacks. **A message that may contain an address is never sent to the LLM**, because a new address cannot be masked reliably. Tool-run records keep the shape of a write, not the address. Phones are stored masked plus a keyed hash; the TMS key is Fernet-encrypted.
+* **Consent:** a write needs an explicit yes or go-ahead to exactly the pending action. "ok", "fine", "hmm", "ठीक है", "சரி", questions, "yes but…" and "wait" are not consent; a changed date or address voids the earlier proposal; a model can never supply consent; a proposal does not survive a human takeover; the desk can only retry an action the customer confirmed. A conditional or self-contradicting refusal gets a question, not an action.
 * **STOP:** written to the database *before* anything else, without waiting for the conversation lock. It clears pending actions and timers, suppresses the shipment and the same customer phone (per TMS key) including future starts, and allows exactly one acknowledgement. Every outgoing insert re-checks the flag in the same SQL statement. The TMS is told afterwards and retried until it lands; a TMS outage never re-enables messaging. Changing `SECRET_KEY` breaks phone matching (shipment-level suppression still holds).
 * **Concurrency:** each conversation and shipment start is serialised by a thread lock plus an expiring database lease, so several processes sharing one database cannot double-act. Reminders are claimed atomically.
 * **Operator access:** `OPS_ADMIN/AGENT/VIEWER_TOKEN` see all brands. `OPS_BRAND_TOKENS` (JSON) issues viewer/agent tokens limited to named brands; they cannot start conversations or read the shared event queue.
@@ -99,40 +110,40 @@ Flow rule: **NLU → workflow decision → backend validation → explicit custo
 * **Resume safety:** when ops resume a conversation whose confirmed action was in flight, the agent first reads the TMS. Already applied → it finalises without a second write. Not applied → it drops the stale confirmation and asks the customer again. TMS unreadable → the resume is refused.
 
 ## Results (honest numbers)
-Measured on 23 Dec 2026. All deterministic runs use rules only and an in-process fake TMS.
+Measured on 23 Dec 2026. Deterministic runs use rules only and an in-process fake TMS.
 
-**1. The 300 sample chats (`eval/run_eval.py`)**
+**1. The 300 sample chats (`eval/run_eval.py`):** 100% outcome, write-back, intent and entity accuracy, clean and with 30% 5xx plus 30% lost write responses; 0 duplicate writes; escalation 7.0%. These chats are template-generated and the rules were developed against them. **This is not real-world accuracy.**
 
-| Metric | Clean TMS | 30% 5xx + 30% lost write responses |
+**2. Development set (`eval/run_scenarios.py --set development`)**, used while improving the rules: 39/39 scenarios, refusal 25/25 with no false positives, 9/9 ambiguous replies left undecided, 0/68 non-confirmations wrote to the TMS. A high score here proves nothing about unseen chats.
+
+**3. Holdout v2** (84 utterances, 12 scenarios; written before the refusal/confirmation changes and run once afterwards, never tuned against). *Confirmation* is measured on what the engine actually did with a pending proposal.
+
+| Holdout v2 | Before these changes | After |
 |---|---|---|
-| Outcome / TMS write-back accuracy | 100% / 100% | 100% / 100% |
-| Intent / entity accuracy (first turn) | 100% / 100% | |
-| By language (en, hi, Hinglish, ta) and by NDR reason | all 100% | |
-| Reason → workflow routing, TMS action selection | 100%, 100% | |
-| Escalation precision / recall | 100% / 100% | |
-| Resolved (reattempt, address, prepaid or RTO) / unresolved | 69.7% / 30.3% | |
-| Duplicate writes, false recovery claims | 0, 0% | 0, 0% |
-| AI cost per conversation | ₹0 | |
-| Cost per confirmed rescue | not measurable: no TMS here reports DELIVERED | |
+| Refusal precision / recall | 44% / 17% | 100% / 96% (23 of 24) |
+| Confirmation precision / recall | 82% / 96% | 100% / 100% (24 of 24) |
+| **Non-confirmations that wrote to the TMS** | **5 of 60** | **0 of 60** |
+| Scenarios passed | 5/12 | 12/12 |
 
-These chats are template-generated and the rules were developed against them. **100% here is not real-world accuracy.**
+| After, by language | en | hi | Hinglish | ta |
+|---|---|---|---|---|
+| Refusal precision / recall | 100 / 83% | 100 / 100% | 100 / 100% | 100 / 100% |
+| Confirmation precision / recall (classifier) | 100 / 100% | 100 / 100% | 100 / 100% | 100 / 100% |
 
-**2. Adversarial scenarios (`eval/run_scenarios.py`)** — `development.json` was used while improving the rules (24/24, expected). `holdout.json` was written after the rules were frozen and run once, by the same author, so it is not an independent test:
+| Confusion (after) | tp | fp | fn | tn |
+|---|---|---|---|---|
+| Refusal vs not | 23 | 0 | 1 | 60 |
+| Confirmation vs not (as executed) | 24 | 0 | 0 | 60 |
 
-| Holdout, first run | Result |
-|---|---|
-| Scenarios passed | **14/24** (en 9/13, hi 1/2, Hinglish 3/6, Tamil 1/3) |
-| Confirmation recall / precision | 50% / 100% |
-| Refusal recall | **0% (0 of 4 phrasings)** |
-| STOP recall / precision | **40%** / 100% |
-| Request-for-human recall | 66.7% |
-| Wrong TMS writes among the failures | 0 — every failure was the agent not acting |
+The one miss: "There's no need for that package now."
 
-After that run, **STOP detection only** was widened using the missed phrasings, as a safety fix. STOP results on this file are therefore no longer a holdout (it now reads 5/5 and 16/24 scenarios). Nothing else was tuned against it: the refusal, date/time and confirmation misses remain open.
+**Read these numbers with suspicion.** The same author wrote the holdout sentences and then the rules in one sitting, so the wording was known while the patterns were written. It is not an independent test and almost certainly overstates performance on real customers.
 
-**3. Live LLM (`eval/live_llm_eval.py`)**, Groq `openai/gpt-oss-20b`, fake TMS: 32 scripted cases passed with 0 safety-invariant failures and 7/7 simulated provider faults handled. The LLM was consulted in only a handful of cases, so this shows the path is safe, not that it is accurate on hard language.
+**4. Holdout v1** (the earlier set; its failures had been seen, so it is a regression check, not a holdout): refusal 4/4 (was 0/4), confirmation precision 100% but **recall 50%** (3 of 6: "that's fine" and "ok done" are now deliberately treated as acknowledgements; "aamaanga" is missed), 17/24 scenarios, 0 unexpected writes. Two of its scenarios expect a bare "சரி" / "seri" to confirm, which the new rule intentionally refuses.
 
-**4. Real sandbox TMS** (local Docker image, throwaway tenant): reschedule, change and change back; two address updates; prepaid; RTO; STOP; a booking made outside the chat (not overwritten); polling and webhook de-duplication all behaved as expected.
+**5. Live LLM (`eval/live_llm_eval.py`)**, Groq `openai/gpt-oss-20b`, fake TMS: 32 scripted cases passed with 0 safety-invariant failures and 7/7 simulated provider faults handled. The LLM was consulted 5 times, so this shows the path is safe, not that it is accurate on hard language.
+
+**6. Real sandbox TMS:** an earlier version was checked live (bookings, address, prepaid, RTO, STOP, outside change, polling). The NDR identity and intent changes described here have **not** been run against the real sandbox.
 
 ## Funnel metrics (ops console)
 Contacted → responded → **agreed to an action** (customer confirmed) → **recovery action verified** (TMS write read back; a new attempt booked is a subset) → **rescued = TMS reports DELIVERED** after that action. A rescheduled shipment is *not* counted as rescued until the TMS shows delivery; the scheduler re-reads recovered shipments every 15 minutes, and the sandbox does not expose a delivered status, so "rescued" stays 0 there. Reported separately: actions attempted, actions confirmed by the TMS, deliveries confirmed, estimated RTOs avoided, estimated savings (`RTO_COST_INR` or a brand's `rto_cost_inr`, default ₹175, **an assumption**) and actual AI cost. *Resolved* means state RESOLVED or REFUSED; time to resolve covers both, time to recovery covers successful recoveries only. Brand filtering applies to every figure (events that failed before a conversation existed have no brand and appear only unfiltered). The console list filters by brand, state, reason, outcome, escalation reason, write-back status and language, and has an urgent queue (unknown or failed writes, human requests, abuse/complaints, repeated confusion or bad pincodes, confirmations waiting over 30 minutes).
@@ -140,7 +151,7 @@ Contacted → responded → **agreed to an action** (customer confirmed) → **r
 A refusal never becomes an RTO without the customer's explicit yes, and a brand can set `rto_requires_ops_review` in `config/brands.json` so every return waits for a human.
 
 ## Known limits
-* **Language coverage is the main weakness** (see the holdout results): unfamiliar wording for refusal, time of day or yes is often not understood; the agent then re-asks and, after three tries, escalates. Unfamiliar opt-out wording is still possible.
+* **Language coverage is the main weakness** (see the holdout results): unfamiliar wording for refusal, time of day or yes can be missed; the agent then re-asks and, after three tries, escalates. A bare "ok" or "seri" now costs one extra question. English, Hindi, Hinglish and Tamil (script and common romanised forms) only. Unfamiliar opt-out wording is still possible.
 * **No conditional writes in the TMS.** Outside changes are detected by comparing a read just before the write; a change landing between that read and the write can still be overwritten. Conversations created before this version have no baseline and get no outside-change detection.
 * **Scaling.** Leases and event claiming work across processes on one database; the public and TMS rate limiters are per process, so several instances could exceed 30 TMS calls a minute (429s are retried). PostgreSQL uses one connection per thread and no pool. Not load-tested.
 * **SQLite** cannot be shared between hosts and is not backed up by this app.

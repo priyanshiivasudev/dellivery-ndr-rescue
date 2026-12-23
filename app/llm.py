@@ -146,5 +146,8 @@ class LLMNLU:
         # an LLM may not introduce STOP-less opt-outs from thin air: require a rule-level corroboration for STOP
         if any(n == "STOP" for n, _ in out.intents) and not N.STOP_PHRASE.search(N.norm(base.text)):
             out.intents = [(n, c) for n, c in out.intents if n != "STOP"] or [("UNRELATED_QUERY", 0.4)]
+        # consent is what authorises a write: a model may never supply it when the rules did not see it
+        if not base.has("CONFIRMATION"):
+            out.intents = [(n, c) for n, c in out.intents if n != "CONFIRMATION"] or [("UNRELATED_QUERY", 0.4)]
         out.intents.sort(key=lambda x: -x[1])
         return out
