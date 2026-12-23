@@ -4,14 +4,12 @@ services:
   - type: web
     name: dellivery-ndr-rescue
     runtime: docker
-    # A persistent disk is required (SQLite lives on it) and Render does not offer disks on the free plan.
-    plan: starter
-    numInstances: 1  # SQLite on one disk: do not scale out (see README > Limitations)
+    # FREE plan: Render offers no persistent disk here, so SQLite lives on the container's ephemeral filesystem.
+    # Every restart, redeploy and idle spin-down (~15 min without traffic) ERASES conversations, opt-outs (STOP) and
+    # event state. Fine for evaluation/demo, NOT for real customers. For a pilot: set `plan: starter` and add
+    #   disk: {name: ndr-data, mountPath: /data, sizeGB: 1}
+    plan: free
     healthCheckPath: /health
-    disk:
-      name: ndr-data
-      mountPath: /data
-      sizeGB: 1
     envVars:
       - key: APP_ENV
         value: production

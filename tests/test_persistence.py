@@ -50,10 +50,13 @@ def test_old_database_is_migrated_in_place(tmp_path):
     assert st.event_counts()["received"] == 0
 
 
-def test_production_files_declare_a_persistent_disk():
+def test_render_blueprint_plan_and_disk_are_consistent():
+    """Render rejects a disk on the free plan, and a paid pilot without one loses its data: the two must agree."""
     from pathlib import Path
     root = Path(__file__).resolve().parent.parent
     y = (root / "render.yaml").read_text()
-    assert "mountPath: /data" in y and "disk:" in y and "DB_PATH" in y and "/data/ndr.db" in y
-    assert "plan: free" not in y  # persistent disks are not available on the free plan
-    assert "DB_PATH=/data/ndr.db" in (root / "Dockerfile").read_text()
+    plan = next(l.split(":", 1)[1].strip() for l in y.splitlines() if l.strip().startswith("plan:"))
+    has_disk = any(l.startswith("    disk:") for l in y.splitlines())
+    assert has_disk == (plan != "free")
+    assert "DB_PATH" in y and "/data/ndr.db" in y
+    assert "DB_PATH=/data/ndr.db" in (root / "Dockerfile").read_text()  # /data exists and is writable in the image
