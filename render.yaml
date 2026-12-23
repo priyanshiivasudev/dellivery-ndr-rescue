@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: dellivery-ndr-rescue
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: EVAL_ENDPOINTS_ENABLED
+        value: "true"
+      - key: SECRET_KEY
+        generateValue: true
+      - key: OPS_ADMIN_TOKEN
+        generateValue: true
+      - key: OPS_AGENT_TOKEN
+        generateValue: true
+      - key: OPS_VIEWER_TOKEN
+        generateValue: true
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: TMS_API_KEY
+        sync: false

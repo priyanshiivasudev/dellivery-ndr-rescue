@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dellivery NDR Rescue · Ops console</title>
+<style>
+  :root{--bg:#f6f7f9;--card:#fff;--line:#e3e6ea;--ink:#1c2430;--mut:#6b7686;--acc:#0b6e4f;--warn:#b45309;--bad:#b42318}
+  *{box-sizing:border-box} body{margin:0;font:14px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+  header{background:#0f1b2d;color:#fff;padding:10px 18px;display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+  header h1{font-size:16px;margin:0;flex:1} header input,header button{font:inherit}
+  header input{padding:5px 8px;border-radius:6px;border:1px solid #345;background:#16253b;color:#fff;width:150px}
+  button{background:var(--acc);color:#fff;border:0;border-radius:6px;padding:6px 12px;cursor:pointer} button.sec{background:#e8ebef;color:var(--ink)} button.dng{background:var(--bad)} button:disabled{opacity:.5}
+  .wrap{display:grid;grid-template-columns:minmax(380px,46%) 1fr;gap:14px;padding:14px}
+  @media(max-width:900px){.wrap{grid-template-columns:1fr}}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;padding:14px 14px 0}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+  .card b{display:block;font-size:22px} .card span{color:var(--mut);font-size:12px}
+  .panel{background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+  .filters{display:flex;gap:6px;padding:10px;flex-wrap:wrap;border-bottom:1px solid var(--line)}
+  select,input.f{padding:5px 8px;border:1px solid var(--line);border-radius:6px;font:inherit;background:#fff}
+  #list{max-height:68vh;overflow:auto} .row{padding:9px 12px;border-bottom:1px solid var(--line);cursor:pointer}
+  .row:hover,.row.sel{background:#eef6f3} .row .t{display:flex;justify-content:space-between;gap:8px}
+  .row .last{color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:13px}
+  .pill{display:inline-block;padding:1px 8px;border-radius:99px;font-size:11px;background:#e8ebef}
+  .RESOLVED{background:#d1fadf;color:#05603a}.REFUSED{background:#fee4e2;color:#b42318}.ESCALATED{background:#fef0c7;color:#93370d}.OPTED_OUT,.CLOSED{background:#e4e7ec}
+  .AWAITING_CONFIRMATION,.COLLECTING_INFORMATION{background:#dbeafe;color:#1d4ed8}
+  #detail{padding:12px;max-height:80vh;overflow:auto} h3{margin:.2em 0 .5em;font-size:15px}
+  .kv{color:var(--mut);font-size:12px;margin-bottom:8px} .bar{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
+  .chat{background:#efeae2;border-radius:8px;padding:8px;max-height:300px;overflow:auto;display:flex;flex-direction:column;gap:5px}
+  .b{max-width:85%;padding:5px 9px;border-radius:7px;white-space:pre-wrap} .b.customer{align-self:flex-end;background:#dcf8c6} .b.agent{background:#fff}
+  .b.ops{background:#fff3cd}.b.system{align-self:center;background:#e1f0f7;font-size:12px} .b i{display:block;font-size:10px;color:var(--mut)}
+  table{border-collapse:collapse;width:100%;font-size:12px} td,th{padding:3px 6px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top} th{color:var(--mut)}
+  .send{display:flex;gap:6px;margin-top:8px} .send input{flex:1;padding:7px;border:1px solid var(--line);border-radius:6px;font:inherit}
+  .tabs{display:flex;gap:4px;margin-top:10px} .tabs button{background:#e8ebef;color:var(--ink)} .tabs button.on{background:var(--acc);color:#fff}
+  code{font-size:11px;word-break:break-all} .empty{color:var(--mut);padding:20px;text-align:center}
+</style></head><body>
+<header><h1>Dellivery NDR Rescue · Ops console</h1>
+  <input id="tok" type="password" placeholder="ops token (if set)"><input id="usr" placeholder="your name">
+  <button class="sec" onclick="saveAuth()">Save</button><span id="role" style="opacity:.7"></span></header>
+<div class="cards" id="cards"></div>
+<div class="wrap">
+  <div>
+    <div class="panel"><div class="filters">
+      <select id="fstate"><option value="">All states</option></select>
+      <select id="freason"><option value="">All reasons</option><option>CUSTOMER_NOT_REACHABLE</option><option>ADDRESS_ISSUE</option><option>COD_NOT_READY</option><option>CUSTOMER_REFUSED</option><option>FUTURE_DELIVERY_REQUESTED</option></select>
+      <select id="fbrand"><option value="">All brands</option></select>
+      <input class="f" id="fq" placeholder="search AWB" size="12">
+      <label><input type="checkbox" id="fattn"> needs attention</label></div>
+      <div id="list"><div class="empty">Loading…</div></div></div>
+    <div class="panel" style="margin-top:12px;padding:12px"><h3>Start a conversation</h3>
+      <div class="send"><input id="sawb" placeholder="AWB"><input id="skey" placeholder="TMS API key (optional)"><button onclick="startConv()">Start</button></div>
+      <div class="bar"><button class="sec" onclick="ingest()">Ingest open NDRs (20)</button><button class="sec" onclick="tick(false)">Run reminders</button><button class="sec" onclick="tick(true)" title="demo: treat all timers as due">Force reminders</button></div>
+      <div id="msg" class="kv"></div></div>
+  </div>
+  <div class="panel"><div id="detail"><div class="empty">Select a conversation</div></div></div>
+</div>
+<script>
+const STATES=["INITIALIZED","CONTACTED","AWAITING_RESPONSE","COLLECTING_INFORMATION","VALIDATING","AWAITING_CONFIRMATION","EXECUTING_ACTION","VERIFYING_ACTION","RESOLVED","REFUSED","ESCALATED","OPTED_OUT","CLOSED"];
+const $=id=>document.getElementById(id); let sel=null, tab='messages';
+$('fstate').innerHTML+=STATES.map(s=>`<option>${s}</option>`).join('');
+$('tok').value=localStorage.tok||''; $('usr').value=localStorage.usr||'';
+function saveAuth(){localStorage.tok=$('tok').value;localStorage.usr=$('usr').value;refresh()}
+async function api(path,opt={}){const h={'content-type':'application/json'};if(localStorage.tok)h['x-ops-token']=localStorage.tok;if(localStorage.usr)h['x-ops-user']=localStorage.usr;
+  const r=await fetch(path,{...opt,headers:h});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.detail||r.status);return j}
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const ago=t=>{if(!t)return'';const m=(Date.now()-new Date(t))/60000;return m<1?'now':m<60?Math.round(m)+'m':m<1440?Math.round(m/60)+'h':Math.round(m/1440)+'d'};
+async function loadMetrics(){try{const m=await api('/api/ops/metrics');const t=m.time_to_resolve_min;
+  const c=[['Contacted',m.contacted],['Responded',m.responded],['Resolved',m.resolved],['Rescued',m.rescued],['Rescued %',m.rescued_pct+'%'],['RTO confirmed',m.rto_confirmed],['Escalated',m.escalated],['Opted out',m.opted_out],
+   ['Median time to resolve',t.median==null?'–':t.median+' min'],['AI cost / rescue',m.cost_per_rescue_inr==null?'–':'₹'+m.cost_per_rescue_inr],['Est. RTO saved','₹'+m.estimated_rto_saved_inr]];
+  $('cards').innerHTML=c.map(([a,b])=>`<div class="card"><b>${b}</b><span>${a}</span></div>`).join('');
+  const bs=Object.keys(m.by_brand); const cur=$('fbrand').value; if($('fbrand').options.length<=1){$('fbrand').innerHTML='<option value="">All brands</option>'+bs.map(b=>`<option>${esc(b)}</option>`).join('');$('fbrand').value=cur}
+  $('role').textContent='';}catch(e){$('cards').innerHTML=`<div class="card"><span>${esc(e.message)}</span></div>`}}
+async function loadList(){const p=new URLSearchParams();for(const [k,id] of [['state','fstate'],['reason','freason'],['brand','fbrand'],['q','fq']])if($(id).value)p.set(k,$(id).value);if($('fattn').checked)p.set('needs_attention','true');
+  try{const j=await api('/api/ops/conversations?'+p);$('list').innerHTML=j.conversations.length?j.conversations.map(c=>`<div class="row ${c.id===sel?'sel':''}" onclick="open_('${c.id}')">
+   <div class="t"><b>${esc(c.awb)} · ${esc(c.brand)}</b><span><span class="pill ${c.state}">${c.state.replace('_',' ')}</span> ${c.open_escalations?'⚠':''}</span></div>
+   <div class="kv" style="margin:0">${esc(c.reason_code)} · ${esc(c.language||'?')} · ${esc(c.outcome||'in progress')} · ${ago(c.updated_at)}${c.human_owner?' · 👤 '+esc(c.human_owner):''}</div>
+   <div class="last">${esc(c.last_message)}</div></div>`).join(''):'<div class="empty">No conversations match</div>'}catch(e){$('list').innerHTML=`<div class="empty">${esc(e.message)}</div>`}}
+async function open_(id){sel=id;await loadDetail();loadList()}
+async function loadDetail(){if(!sel)return;try{const d=await api('/api/ops/conversations/'+sel);const c=d.conversation;const mine=c.human_owner;
+  const body=tab==='messages'?`<div class="chat" id="chat">${d.messages.map(m=>`<div class="b ${m.role}"><i>${m.role} · ${new Date(m.at).toLocaleTimeString()}</i>${esc(m.text)}</div>`).join('')}</div>`
+  :tab==='timeline'?`<table><tr><th>time</th><th>event</th><th>detail</th></tr>${d.timeline.map(t=>`<tr><td>${new Date(t.at).toLocaleTimeString()}</td><td><b>${esc(t.kind)}</b></td><td><code>${esc(JSON.stringify(t.detail))}</code></td></tr>`).join('')}</table>`
+  :`<table><tr><th>tool</th><th>status</th><th>idempotency key</th><th>attempts</th><th>error</th></tr>${d.tool_runs.map(t=>`<tr><td>${esc(t.tool)}<br><code>${esc(JSON.stringify(t.request))}</code></td><td>${esc(t.status)}</td><td><code>${esc(t.idem_key)}</code></td><td>${t.attempts}</td><td>${esc(t.error)}</td></tr>`).join('')||'<tr><td colspan=5>none</td></tr>'}</table>
+   <h3 style="margin-top:12px">Escalations</h3><table>${d.escalations.map(e=>`<tr><td>${esc(e.reason)}</td><td>${esc(e.status)}${e.owner?' · '+esc(e.owner):''}</td><td>${e.blocking?'blocking':'info'}</td></tr>`).join('')||'<tr><td>none</td></tr>'}</table>`;
+  $('detail').innerHTML=`<h3>${esc(c.awb)} · ${esc(c.brand)} <span class="pill ${c.state}">${c.state}</span></h3>
+   <div class="kv">${esc(c.customer_first_name)} · ${esc(c.phone_masked)} · ${esc(c.reason_code)} (${esc(c.remark)}) · lang ${esc(c.language||'?')} · workflow ${esc(c.workflow)} · outcome <b>${esc(c.outcome||'–')}</b>${c.review_flag?` · <span style="color:var(--warn)">⚑ ${esc(c.review_flag)}</span>`:''}${c.opted_out?' · <b style="color:var(--bad)">OPTED OUT</b>':''}</div>
+   <div class="bar"><button ${mine||c.opted_out?'disabled':''} onclick="act('takeover')">Take over</button><button class="sec" ${mine?'':'disabled'} onclick="act('resume')">Resume automation</button>
+   <button class="dng" onclick="if(confirm('Close this conversation?'))act('close')">Close</button><button class="sec" onclick="act('retry')" ${(c.pending&&c.pending.action)?'':'disabled'}>Retry confirmed action</button>
+   <a href="/chat/${c.id}" target="_blank"><button class="sec">Open customer chat ↗</button></a></div>
+   <div class="tabs">${['messages','timeline','tools'].map(t=>`<button class="${tab===t?'on':''}" onclick="tab='${t}';loadDetail()">${t}</button>`).join('')}</div><div style="margin-top:8px">${body}</div>
+   ${tab==='messages'?`<div class="send"><input id="reply" placeholder="${mine?'Message the customer…':'Take over to reply'}" ${mine&&!c.opted_out?'':'disabled'} onkeydown="if(event.key==='Enter')sendOps()"><button ${mine&&!c.opted_out?'':'disabled'} onclick="sendOps()">Send</button></div>`:''}`;
+  const ch=$('chat');if(ch)ch.scrollTop=ch.scrollHeight}catch(e){$('detail').innerHTML=`<div class="empty">${esc(e.message)}</div>`}}
+async function act(a){try{const r=await api(`/api/ops/conversations/${sel}/${a}`,{method:'POST',body:'{}'});$('msg').textContent=a+' ok'}catch(e){$('msg').textContent=a+' failed: '+e.message}await loadDetail();loadList()}
+async function sendOps(){const t=$('reply').value.trim();if(!t)return;try{await api(`/api/ops/conversations/${sel}/send`,{method:'POST',body:JSON.stringify({text:t})})}catch(e){$('msg').textContent=e.message}await loadDetail()}
+async function startConv(){try{const r=await api('/api/chat/start',{method:'POST',body:JSON.stringify({awb:$('sawb').value.trim(),tms_api_key:$('skey').value.trim()||null})});$('msg').innerHTML=`Started. Customer chat: <a href="${r.chat_url}" target="_blank">${r.chat_url}</a>`;refresh();open_(r.conversation_id)}catch(e){$('msg').textContent='Could not start: '+e.message}}
+async function ingest(){try{const r=await api('/api/ops/ingest',{method:'POST',body:JSON.stringify({limit:20})});$('msg').textContent='Ingest: '+JSON.stringify(r);refresh()}catch(e){$('msg').textContent=e.message}}
+async function tick(f){try{const r=await api('/api/ops/tick?force='+f,{method:'POST'});$('msg').textContent='Scheduler: '+JSON.stringify(r);refresh()}catch(e){$('msg').textContent=e.message}}
+function refresh(){loadMetrics();loadList();loadDetail()}
+['fstate','freason','fbrand','fattn'].forEach(i=>$(i).onchange=loadList);$('fq').oninput=loadList;
+refresh();setInterval(()=>{loadMetrics();loadList();if(document.activeElement.id!=='reply')loadDetail()},4000);
+</script></body></html>

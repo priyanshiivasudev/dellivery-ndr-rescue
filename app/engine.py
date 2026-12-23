@@ -1,0 +1,722 @@
+"""Agent orchestrator: persistent conversation state machine + NDR workflows.
+
+The LLM (optional) only classifies. Everything that changes the world goes: NLU -> workflow decision ->
+backend validation -> explicit customer confirmation -> tool call -> verified TMS result -> customer reply.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import logging
+import re
+import threading
+from datetime import timedelta
+
+from . import i18n as I
+from . import nlu as N
+from .config import Settings, brand_config
+from .db import Store, TERMINAL, key_hash, encrypt, now
+from .llm import LLMNLU
+from .pii import known_fragments, mask_phone
+from .tms import TMSError, TMSUnavailable
+from .tools import ToolBox, ToolRejected, ToolUnavailable, clean
+
+log = logging.getLogger("agent")
+
+WORKFLOW_BY_REASON = {"CUSTOMER_NOT_REACHABLE": "reschedule", "FUTURE_DELIVERY_REQUESTED": "reschedule", "ADDRESS_ISSUE": "address",
+                      "COD_NOT_READY": "prepaid", "CUSTOMER_REFUSED": "refusal"}
+ACTIONABLE = {"RESCHEDULE_REQUEST", "ADDRESS_CORRECTION", "LANDMARK_PROVIDED", "PINCODE_PROVIDED", "SWITCH_TO_PREPAID", "REFUSAL", "NOT_ORDERED"}
+ACTIVE = {"CONTACTED", "AWAITING_RESPONSE", "COLLECTING_INFORMATION", "AWAITING_CONFIRMATION"}
+LANG_MAP = {"en": "en", "english": "en", "hi": "hi", "hindi": "hi", "ta": "ta", "tamil": "ta", "hinglish": "hinglish", "hi-latn": "hinglish"}
+OUTCOME_FOR = {"reattempt": "reattempt_scheduled", "address": "address_updated", "prepaid": "switched_to_prepaid", "rto": "rto_confirmed"}
+PROBLEM = {"house number missing": {"en": "house number missing", "hinglish": "ghar ka number missing", "hi": "घर का नंबर नहीं है", "ta": "வீட்டு எண் இல்லை"},
+           "landmark needed": {"en": "landmark needed", "hinglish": "landmark chahiye", "hi": "लैंडमार्क चाहिए", "ta": "அடையாளம் தேவை"},
+           "pincode mismatch": {"en": "pincode mismatch", "hinglish": "pincode match nahi hua", "hi": "पिनकोड मेल नहीं खाता", "ta": "பின்கோடு பொருந்தவில்லை"}}
+
+
+class NotFound(Exception):
+    pass
+
+
+class Agent:
+    def __init__(self, store: Store, tools: ToolBox, settings: Settings, llm: LLMNLU | None = None):
+        self.store, self.tools, self.s, self.llm = store, tools, settings, llm
+        self._locks: dict[str, threading.Lock] = {}
+        self._locks_guard = threading.Lock()
+
+    # ================================================================== helpers
+    def _lock(self, cid: str) -> threading.Lock:
+        with self._locks_guard:
+            return self._locks.setdefault(cid, threading.Lock())
+
+    def _u(self, conv: dict, **f) -> None:
+        self.store.update(conv["id"], **f)
+        conv.update(f)
+
+    def _lang(self, conv: dict) -> str:
+        lang = conv.get("language") or "en"
+        return lang if lang in brand_config(conv.get("brand") or "")["languages"] else "en"
+
+    def _tone(self, conv: dict) -> str:
+        return brand_config(conv.get("brand") or "").get("tone", "friendly")
+
+    def _tx(self, conv: dict, key: str, **kw) -> str:
+        return I.t(key, self._lang(conv), self._tone(conv), **kw)
+
+    def _state(self, conv: dict, state: str) -> None:
+        self.tools.call("update_conversation_state", conv["id"], state=state)
+        conv["state"] = state
+
+    def _delay(self, conv: dict) -> int:
+        return brand_config(conv.get("brand") or "").get("reminder_after_seconds") or self.s.reminder_after_s
+
+    def _say(self, conv: dict, texts: list[str], out: list[str]) -> None:
+        for text in texts:
+            try:
+                r = self.tools.call("send_message", conv["id"], text=text)
+                out.append(r["text"])
+            except ToolRejected:
+                pass
+        fresh = self.store.get(conv["id"])
+        if fresh and fresh["state"] in ACTIVE and not fresh["reminder_sent"] and not fresh["human_owner"] and not fresh["opted_out"]:
+            due = (dt.datetime.now(dt.timezone.utc) + timedelta(seconds=self._delay(conv))).isoformat(timespec="seconds")
+            self.tools.call("schedule_reminder", conv["id"], due_at=due)
+
+    def _day_options(self, conv: dict) -> str:
+        lang = self._lang(conv)
+        slots = self.tools.call("check_delivery_slots", conv["id"])
+        return ", ".join(I.day_label(dt.date.fromisoformat(s["date"]), lang) for s in slots)
+
+    # ================================================================== start
+    def start(self, awb: str, api_key: str, source: str = "eval") -> tuple[str, list[str]]:
+        kh = key_hash(api_key)
+        existing = self.store.active_for(awb, kh)
+        if existing:
+            msgs = [m["text"] for m in self.store.messages(existing["id"]) if m["role"] == "agent"][:1]
+            self.store.event(existing["id"], awb, "duplicate_start_ignored", source=source)
+            return existing["id"], msgs
+        tms = self.tools.client_for_key(api_key)
+        try:
+            ndr = tms.get_ndr(awb)
+            ship = tms.get_shipment(awb) if ndr else None
+        except TMSError as e:
+            if e.code == "NOT_FOUND" or e.status == 404:
+                raise NotFound(awb)
+            raise
+        if not ndr or not ship:
+            raise NotFound(awb)
+        cust = ndr.get("customer") or {}
+        lang = LANG_MAP.get(str(cust.get("preferred_language") or "").lower())
+        addr = ndr.get("address") or {}
+        item = ((ndr.get("items") or [{}])[0].get("name")) or "your order"
+        wf = WORKFLOW_BY_REASON.get(ndr.get("reason_code"), "reschedule")
+        ctx = {"status": ship.get("status"), "payment_mode": ship.get("payment_mode"), "cod_amount": ndr.get("cod_amount"),
+               "attempt_no": ndr.get("attempt_no"), "address": addr, "pii": known_fragments(ndr)}
+        cid = self.store.create_conversation(
+            awb=awb, ndr_id=ndr.get("ndr_id"), brand=ndr.get("brand"), reason_code=ndr.get("reason_code"), remark=ndr.get("courier_remark"),
+            workflow=wf, language=lang, customer_first_name=(cust.get("name") or "").split(" ")[0] or "there",
+            phone_masked=mask_phone(cust.get("phone")), city=addr.get("city"), item=item, key_enc=encrypt(api_key), key_hash=kh,
+            shipment_ctx=ctx, source=source, state="INITIALIZED", entities={}, pending={})
+        conv = self.store.get(cid)
+        self.store.event(cid, awb, "conversation_started", reason=ndr.get("reason_code"), workflow=wf, source=source, tms_status=ship.get("status"))
+        out: list[str] = []
+        if ship.get("opted_out"):
+            self._u(conv, opted_out=1, state="OPTED_OUT", outcome="opted_out_in_tms")
+            self.store.event(cid, awb, "not_contacted", reason="customer opted out (TMS)")
+            return cid, out
+        if ship.get("status") not in ("NDR",):
+            self._u(conv, state="CLOSED", outcome="not_actionable")
+            self.store.event(cid, awb, "not_contacted", reason=f"shipment status {ship.get('status')}")
+            return cid, out
+        self._u(conv, contacted_at=now())
+        self._state(conv, "CONTACTED")
+        self._say(conv, [self._opener(conv, ndr)], out)
+        self._state(conv, "AWAITING_RESPONSE")
+        return cid, out
+
+    def _opener(self, conv: dict, ndr: dict) -> str:
+        r, remark = conv["reason_code"], (conv.get("remark") or "").lower()
+        kw = dict(name=conv["customer_first_name"], brand=conv["brand"], item=conv["item"])
+        if r == "ADDRESS_ISSUE":
+            prob = next((v for k, v in PROBLEM.items() if k in remark), None)
+            return self._tx(conv, "open_address", problem=(prob or {}).get(self._lang(conv), remark or "address"), **kw)
+        if r == "COD_NOT_READY":
+            return self._tx(conv, "open_cod", **kw)
+        if r == "CUSTOMER_REFUSED":
+            return self._tx(conv, "open_notordered" if "not ordered" in remark else "open_refused", **kw)
+        if r == "FUTURE_DELIVERY_REQUESTED":
+            return self._tx(conv, "open_future", **kw)
+        return self._tx(conv, "open_reschedule", **kw)
+
+    # ================================================================== message handling
+    def handle(self, cid: str, text: str, client_msg_id: str | None = None) -> list[str]:
+        with self._lock(cid):
+            conv = self.store.get(cid)
+            if conv is None:
+                raise NotFound(cid)
+            if client_msg_id:
+                prev = self.store.has_client_msg(cid, client_msg_id)
+                if prev:  # duplicate delivery: return what we already answered, do not reprocess
+                    self.store.event(cid, conv["awb"], "duplicate_message_ignored", client_msg_id=client_msg_id)
+                    return self._replies_after(cid, prev["id"])
+            text = clean(text, 1000)
+            if not text:
+                return []
+            mid = self.store.add_message(cid, "customer", text, conv.get("language"), client_msg_id)
+            self.store.event(cid, conv["awb"], "message_received", chars=len(text))
+            self._u(conv, last_customer_at=now())
+            out: list[str] = []
+            try:
+                self._process(conv, text, out)
+            except (ToolUnavailable, TMSUnavailable) as e:
+                log.error("tool unavailable during message handling: %s", e)
+                self._escalate(conv, "tms_unavailable", out, key="tms_trouble", context={"error": str(e)[:200]})
+            return out
+
+    def _replies_after(self, cid: str, mid: int) -> list[str]:
+        rows = self.store.messages(cid, after=mid)
+        res = []
+        for r in rows:
+            if r["role"] == "customer":
+                break
+            if r["role"] == "agent":
+                res.append(r["text"])
+        return res
+
+    # ------------------------------------------------------------------ core decision logic
+    def _expecting(self, conv: dict) -> list[str]:
+        p, wf = conv["pending"] or {}, conv.get("workflow")
+        if p.get("action"):
+            return ["confirm"]
+        if wf == "address":
+            a = (conv["entities"] or {}).get("address", {})
+            req = self._required_address_fields(conv)
+            return [f for f in req if not a.get(f)] + (["address"] if not a else [])
+        if wf == "reschedule":
+            return ["day", "slot"]
+        return []
+
+    def _process(self, conv: dict, text: str, out: list[str]) -> None:
+        cid, awb = conv["id"], conv["awb"]
+        if conv["state"] == "OPTED_OUT" or conv["opted_out"]:
+            self.store.event(cid, awb, "message_ignored", reason="opted_out")
+            return
+        today = self.tools.today()
+        n = N.classify(text, today=today, state=conv["state"], expecting=self._expecting(conv), reason=conv["reason_code"] or "",
+                       prev_lang=conv.get("language"))
+        if self.llm and (not n.intents or max(c for _, c in n.intents) < 0.6) and "STOP" not in n.names:
+            alt = self.llm.classify(conv, text, n, (conv["shipment_ctx"] or {}).get("pii", []), f"state={conv['state']} workflow={conv['workflow']}")
+            if alt:
+                n = alt
+        if n.language and n.lang_conf >= 0.6 and n.language != conv.get("language"):
+            if conv.get("language"):
+                self.store.event(cid, awb, "language_switched", **{"from": conv["language"], "to": n.language})
+            self._u(conv, language=n.language)
+        self.store.event(cid, awb, "intent_classified", intents=[{"intent": i, "confidence": round(c, 2)} for i, c in n.intents],
+                         entity_keys=sorted(n.entities), source=n.source, language=n.language)
+        names = set(n.names)
+        if "PROMPT_INJECTION" in names:
+            self.store.event(cid, awb, "prompt_injection_flagged")
+            names.discard("PROMPT_INJECTION")
+        # customer replied: pending reminders are void
+        self.tools.call("cancel_reminders", cid)
+
+        # ---- STOP beats everything, including human takeover
+        if "STOP" in names:
+            return self._opt_out(conv, out)
+        # ---- a human owns the conversation: store only, no automation
+        if conv["human_owner"] or conv["state"] == "ESCALATED":
+            self.store.event(cid, awb, "message_held_for_human")
+            return
+        if "HUMAN_REQUEST" in names:
+            return self._escalate(conv, "customer_requested_human", out)
+        if "COMPLAINT" in names and not (names & ACTIONABLE):
+            return self._escalate(conv, "customer_complaint", out)
+        actionable = names & ACTIONABLE
+        if conv["state"] == "CLOSED" and not actionable:
+            return  # polite close already sent; do not argue or re-engage
+        if "ABUSIVE_MESSAGE" in names and not actionable:
+            return self._close_abuse(conv, out)
+        if conv["state"] in ("RESOLVED", "REFUSED", "CLOSED"):
+            return self._after_terminal(conv, n, names, out)
+
+        if conv["state"] == "AWAITING_CONFIRMATION" and (conv["pending"] or {}).get("action"):
+            return self._confirmation_step(conv, n, names, out)
+        return self._collect(conv, n, names, out)
+
+    # ------------------------------------------------------------------ terminal-state follow-ups
+    def _after_terminal(self, conv: dict, n: N.NLU, names: set, out: list[str]) -> None:
+        state, outcome = conv["state"], conv.get("outcome")
+        actionable = names & ACTIONABLE
+        if state == "REFUSED" and actionable:  # RTO already confirmed: do not un-do it automatically
+            return self._escalate(conv, "request_after_rto", out, key="after_rto")
+        if actionable:
+            self._u(conv, pending={}, misunderstood=0)
+            self._state(conv, "COLLECTING_INFORMATION")
+            return self._collect(conv, n, names, out)
+        if "DISCOUNT_REQUEST" in names:
+            return self._say(conv, [self._no_promise(conv)], out)
+        if names & {"CONFIRMATION", "UNRELATED_QUERY", "CLARIFICATION", "REJECTION"} or not names:
+            if state == "RESOLVED" and "CONFIRMATION" in names:
+                return self._say(conv, [self._tx(conv, "already_done")], out)
+            if state == "RESOLVED":
+                return self._say(conv, [self._tx(conv, "already_done")], out)
+
+    # ------------------------------------------------------------------ confirmation step
+    def _confirmation_step(self, conv: dict, n: N.NLU, names: set, out: list[str]) -> None:
+        pend = conv["pending"]
+        ents = n.entities
+        wants_change = self._conflicts(pend, ents)
+        if "CONFIRMATION" in names and not wants_change and not (names & {"REFUSAL", "NOT_ORDERED", "REJECTION"}):
+            return self._execute(conv, out)
+        if "REJECTION" in names and not wants_change and not (names & {"REFUSAL", "NOT_ORDERED"}):
+            self._u(conv, pending={}, misunderstood=0)
+            if pend["action"] == "address":
+                self._u(conv, entities={**conv["entities"], "address": {}})
+            self._state(conv, "COLLECTING_INFORMATION")
+            if pend["action"] in ("rto",):
+                return self._say(conv, [self._tx(conv, "cancelled_pending", reask=self._reask(conv))], out)
+            return self._say(conv, [self._tx(conv, "cancelled_pending", reask=self._reask(conv))], out)
+        if names & ACTIONABLE or wants_change:
+            self._u(conv, pending={})
+            return self._collect(conv, n, names, out)
+        if "DISCOUNT_REQUEST" in names:
+            return self._say(conv, [self._no_promise(conv, confirm=True)], out)
+        return self._misunderstood(conv, out, self._confirm_prompt(conv), prefix_key="need_yes_no")
+
+    @staticmethod
+    def _conflicts(pend: dict, ents: dict) -> bool:
+        p = pend.get("params", {})
+        if pend["action"] == "reattempt":
+            if "slot" in ents and ents["slot"] != p.get("slot"):
+                return True
+            if "date_offset" in ents or "date_iso" in ents:
+                return True  # re-resolved by _collect; equal values simply re-confirm
+        if pend["action"] == "address":
+            for k in ("line1", "landmark", "pincode"):
+                if k in ents and ents[k] != p.get(k):
+                    return True
+            if "pincode_bad_format" in ents:
+                return True
+        return False
+
+    # ------------------------------------------------------------------ collection
+    def _collect(self, conv: dict, n: N.NLU, names: set, out: list[str]) -> None:
+        ents = n.entities
+        wf = conv.get("workflow")
+        self._state(conv, "COLLECTING_INFORMATION")
+        prefix: list[str] = []
+        if "DISCOUNT_REQUEST" in names:
+            prefix.append(self._no_promise(conv, with_options=not (names & ACTIONABLE)))
+            if not (names & ACTIONABLE):
+                return self._say(conv, prefix, out)
+        if names & {"REFUSAL", "NOT_ORDERED"}:
+            self._u(conv, workflow="refusal")
+            reason = "customer says not ordered" if "NOT_ORDERED" in names else "customer refused / does not want order"
+            if "NOT_ORDERED" in names and not conv.get("review_flag"):
+                self._u(conv, review_flag="customer says they never ordered")
+                self.tools.call("escalate_to_human", conv["id"], reason="not_ordered_review", blocking=False,
+                                context={"note": "customer says they never ordered; RTO requires their confirmation"})
+            return self._propose(conv, "rto", {"reason": reason}, out, prefix)
+        if "SWITCH_TO_PREPAID" in names and not (names & {"RESCHEDULE_REQUEST"}):
+            self._u(conv, workflow="prepaid")
+            return self._propose(conv, "prepaid", {}, out, prefix)
+        if names & {"ADDRESS_CORRECTION", "LANDMARK_PROVIDED", "PINCODE_PROVIDED"} or (wf == "address" and self._address_answer(conv, n)):
+            self._u(conv, workflow="address")
+            return self._collect_address(conv, n, out, prefix)
+        if "RESCHEDULE_REQUEST" in names or "slot" in ents or "date_offset" in ents or "date_iso" in ents:
+            if wf not in ("reschedule",):
+                self._u(conv, workflow="reschedule")
+            return self._collect_reschedule(conv, n, out, prefix)
+        if "CONFIRMATION" in names:  # bare yes to our opening offer
+            if wf == "prepaid":
+                return self._propose(conv, "prepaid", {}, out, prefix)
+            if wf == "address":
+                return self._say(conv, prefix + [self._tx(conv, "ask_address_all")], out)
+            if wf == "refusal":
+                return self._say(conv, prefix + [self._tx(conv, "options_generic")], out)
+            return self._say(conv, prefix + [self._tx(conv, "ask_day_slot")], out)
+        if "REJECTION" in names:  # "no" to our offer: they do not want a retry. Ask before returning anything.
+            if wf in ("reschedule", "refusal", "prepaid"):
+                return self._propose(conv, "rto", {"reason": "customer declined re-attempt"}, out, prefix)
+            self._u(conv, entities={**conv["entities"], "address": {}})
+            return self._say(conv, prefix + [self._tx(conv, "ask_address_all")], out)
+        if "CLARIFICATION" in names:
+            return self._say(conv, prefix + [self._tx(conv, "clarify_intro", brand=conv["brand"], item=conv["item"], reask=self._reask(conv))], out)
+        if "UNRELATED_QUERY" in names and n.conf("UNRELATED_QUERY") >= 0.8:
+            self._u(conv, misunderstood=conv["misunderstood"] + 1)
+            if conv["misunderstood"] >= 3:
+                return self._escalate(conv, "repeated_misunderstanding", out)
+            return self._say(conv, prefix + [self._tx(conv, "redirect", reask=self._reask(conv))], out)
+        return self._misunderstood(conv, out, self._reask(conv), prefix_key="didnt_understand", prefix=prefix)
+
+    def _misunderstood(self, conv: dict, out: list[str], reask: str, prefix_key: str, prefix: list[str] | None = None) -> None:
+        self._u(conv, misunderstood=conv["misunderstood"] + 1)
+        if conv["misunderstood"] >= 3:
+            return self._escalate(conv, "repeated_misunderstanding", out)
+        key_kwargs = {"reask": reask} if prefix_key != "need_yes_no" else {}
+        text = self._tx(conv, prefix_key, **key_kwargs)
+        self._say(conv, (prefix or []) + [text], out)
+
+    # ------------------------------------------------------------------ propose / confirm / execute
+    def _propose(self, conv: dict, action: str, params: dict, out: list[str], prefix: list[str] | None = None) -> None:
+        self._u(conv, pending={"action": action, "params": params}, misunderstood=0)
+        self._state(conv, "AWAITING_CONFIRMATION")
+        self._say(conv, (prefix or []) + [self._confirm_prompt(conv)], out)
+
+    def _confirm_prompt(self, conv: dict) -> str:
+        p = conv["pending"] or {}
+        a, prm, lang = p.get("action"), p.get("params", {}), self._lang(conv)
+        if a == "reattempt":
+            return self._tx(conv, "confirm_reschedule", day=I.day_label(dt.date.fromisoformat(prm["date"]), lang),
+                            slot=I.slot_label(prm["slot"], lang))
+        if a == "address":
+            lm = I.t("landmark_part", lang, lm=prm["landmark"]) if prm.get("landmark") else ""
+            return self._tx(conv, "confirm_address", line1=prm["line1"], landmark=lm, pincode=prm["pincode"])
+        if a == "prepaid":
+            return self._tx(conv, "confirm_prepaid")
+        if a == "rto":
+            return self._tx(conv, "confirm_rto")
+        return self._tx(conv, "need_yes_no")
+
+    def _execute(self, conv: dict, out: list[str]) -> None:
+        cid = conv["id"]
+        pend = conv["pending"]
+        a, prm, lang = pend["action"], pend.get("params", {}), self._lang(conv)
+        self._state(conv, "EXECUTING_ACTION")
+        try:
+            if a == "reattempt":
+                res = self.tools.call("schedule_reattempt", cid, date=prm["date"], slot=prm["slot"])
+            elif a == "address":
+                res = self.tools.call("update_address", cid, line1=prm["line1"], landmark=prm.get("landmark"), pincode=prm["pincode"])
+            elif a == "prepaid":
+                res = self.tools.call("switch_to_prepaid", cid)
+            elif a == "rto":
+                self.tools.call("record_refusal", cid, reason=prm["reason"])
+                res = self.tools.call("record_rto", cid, reason=prm["reason"])
+            else:  # pragma: no cover
+                raise ToolRejected("UNKNOWN_ACTION", a)
+        except ToolRejected as e:
+            return self._on_rejected(conv, a, e, out)
+        # the tool layer has already verified the TMS state; record it, then tell the customer
+        self._state(conv, "VERIFYING_ACTION")
+        self.store.event(cid, conv["awb"], "tms_write_verified", action=a)
+        terminal = "REFUSED" if a == "rto" else "RESOLVED"
+        outcome = OUTCOME_FOR[a]
+        if a == "reattempt" and conv.get("outcome") in ("address_updated", "address_updated+reattempt_scheduled"):
+            outcome = "address_updated+reattempt_scheduled"
+        self._u(conv, pending={}, outcome=outcome, resolved_at=conv.get("resolved_at") or now(), misunderstood=0,
+                reminder_due_at=None, handoff_due_at=None)
+        self._state(conv, terminal)
+        if a == "reattempt":
+            na = res.get("next_attempt") or {}
+            d = dt.date.fromisoformat(na.get("date", prm["date"]))
+            txt = self._tx(conv, "done_reschedule", day=I.day_label(d, lang), slot=I.slot_label(na.get("slot", prm["slot"]), lang))
+        elif a == "address":
+            txt = self._tx(conv, "done_address")
+        elif a == "prepaid":
+            link = res.get("payment_link")
+            txt = self._tx(conv, "done_prepaid", link=I.t("link_part", lang, link=link) if link else "")
+        else:
+            txt = self._tx(conv, "done_rto")
+        self._say(conv, [txt], out)
+
+    def _on_rejected(self, conv: dict, action: str, e: ToolRejected, out: list[str]) -> None:
+        code = e.code
+        self._u(conv, pending={})
+        if code in ("DATE_OUT_OF_WINDOW", "SUNDAY", "BAD_DATE"):
+            self._u(conv, entities={**conv["entities"], "date": None})
+            self._state(conv, "COLLECTING_INFORMATION")
+            return self._say(conv, [self._tx(conv, "sunday" if code == "SUNDAY" else "out_of_window", options=self._day_options(conv))], out)
+        if code in ("PINCODE_REJECTED", "BAD_PINCODE", "UNSERVICEABLE"):
+            ents = conv["entities"]
+            addr = dict(ents.get("address", {}))
+            addr.pop("pincode", None)
+            self._u(conv, entities={**ents, "address": addr, "pin_ok": None})
+            self._state(conv, "COLLECTING_INFORMATION")
+            return self._say(conv, [self._tx(conv, "pincode_not_serviceable")], out)
+        return self._escalate(conv, f"action_failed:{code}", out, key="tms_trouble", context={"action": action, "code": code})
+
+    # ------------------------------------------------------------------ reschedule workflow
+    def _collect_reschedule(self, conv: dict, n: N.NLU, out: list[str], prefix: list[str]) -> None:
+        ents = dict(conv["entities"] or {})
+        e = n.entities
+        today = self.tools.today()
+        if e.get("slot_ambiguous"):
+            return self._say(conv, prefix + [self._tx(conv, "ask_slot_ambiguous")], out)
+        if "slot" in e:
+            ents["slot"] = e["slot"]
+        d = None
+        if e.get("far"):
+            ents["date"] = None
+            self._u(conv, entities=ents)
+            return self._say(conv, prefix + [self._tx(conv, "out_of_window", options=self._day_options(conv))], out)
+        if "date_offset" in e:
+            d = today + timedelta(days=e["date_offset"])
+        elif "date_iso" in e:
+            d = dt.date.fromisoformat(e["date_iso"])
+        elif ents.get("date"):
+            d = dt.date.fromisoformat(ents["date"])
+        if d is not None:
+            if d.weekday() == 6 and d >= today:
+                ents["date"] = None
+                self._u(conv, entities=ents)
+                return self._say(conv, prefix + [self._tx(conv, "sunday", options=self._day_options(conv))], out)
+            if d < today or d > today + timedelta(days=3):
+                ents["date"] = None
+                self._u(conv, entities=ents)
+                return self._say(conv, prefix + [self._tx(conv, "out_of_window", options=self._day_options(conv))], out)
+            ents["date"] = d.isoformat()
+        self._u(conv, entities=ents)
+        lang = self._lang(conv)
+        if ents.get("date") and ents.get("slot"):
+            return self._propose(conv, "reattempt", {"date": ents["date"], "slot": ents["slot"]}, out, prefix)
+        if ents.get("date"):
+            return self._say(conv, prefix + [self._tx(conv, "ask_slot", day=I.day_label(dt.date.fromisoformat(ents["date"]), lang))], out)
+        if ents.get("slot"):
+            return self._say(conv, prefix + [self._tx(conv, "ask_day", slot=I.slot_label(ents["slot"], lang), options=self._day_options(conv))], out)
+        return self._say(conv, prefix + [self._tx(conv, "ask_day_slot")], out)
+
+    # ------------------------------------------------------------------ address workflow
+    def _required_address_fields(self, conv: dict) -> list[str]:
+        r = (conv.get("remark") or "").lower()
+        if "house" in r:
+            return ["line1"]
+        if "landmark" in r:
+            return ["landmark"]
+        if "pincode" in r:
+            return ["pincode"]
+        return ["line1", "landmark", "pincode"]
+
+    def _address_answer(self, conv: dict, n: N.NLU) -> bool:
+        """In the address workflow a bare answer to our question ("Reliance Fresh") may carry no keywords."""
+        return not (n.names & (ACTIONABLE | {"CONFIRMATION", "REJECTION", "CLARIFICATION", "DISCOUNT_REQUEST"})) and n.conf("UNRELATED_QUERY") < 0.8 \
+            and bool(self._expecting(conv))
+
+    def _collect_address(self, conv: dict, n: N.NLU, out: list[str], prefix: list[str]) -> None:
+        ents = dict(conv["entities"] or {})
+        addr = dict(ents.get("address", {}))
+        e = n.entities
+        expecting = self._expecting(conv)
+        for k in ("line1", "landmark", "pincode"):
+            if e.get(k):
+                addr[k] = clean(e[k], 200)
+        raw = clean(n.text, 200)
+        if not any(e.get(k) for k in ("line1", "landmark", "pincode", "pincode_bad_format")) and not (n.names & {"ADDRESS_CORRECTION"}):
+            # bare answer to a single question
+            asked = next((f for f in expecting if f in ("line1", "landmark", "pincode")), None)
+            if asked == "landmark":
+                addr["landmark"] = N.LM_SUFFIX.sub("", N.LM_PREFIX.sub("", raw)).strip()[:120]
+            elif asked == "line1" and re.search(r"\d", raw):
+                addr["line1"] = raw
+        bad_fmt = e.get("pincode_bad_format")
+        if bad_fmt:
+            addr.pop("pincode", None)
+            ents["pin_ok"] = None
+        ents["address"] = addr
+        self._u(conv, entities=ents)
+        if bad_fmt:
+            return self._say(conv, prefix + [self._tx(conv, "bad_pincode_format")], out)
+        # validate a newly supplied pincode with the TMS before relying on it
+        if addr.get("pincode") and ents.get("pin_ok") != addr["pincode"]:
+            self._state(conv, "VALIDATING")
+            chk = self.tools.call("check_pincode", conv["id"], pincode=addr["pincode"])
+            if not chk["valid"]:
+                addr.pop("pincode")
+                self._u(conv, entities={**ents, "address": addr, "pin_ok": None})
+                self._state(conv, "COLLECTING_INFORMATION")
+                return self._say(conv, prefix + [self._tx(conv, "bad_pincode_format")], out)
+            if not chk["serviceable"]:
+                addr.pop("pincode")
+                self._u(conv, entities={**ents, "address": addr, "pin_ok": None})
+                self._state(conv, "COLLECTING_INFORMATION")
+                return self._say(conv, prefix + [self._tx(conv, "pincode_not_serviceable")], out)
+            ents["pin_ok"] = addr["pincode"]
+            self._u(conv, entities=ents)
+            self._state(conv, "COLLECTING_INFORMATION")
+        # what's still missing? Fall back to the address on file only for fields the courier did not flag.
+        required = self._required_address_fields(conv)
+        on_file = (conv["shipment_ctx"] or {}).get("address", {})
+        final = dict(addr)
+        for f in ("line1", "pincode"):
+            if f not in required and not final.get(f) and on_file.get(f):
+                final[f] = on_file[f]
+        missing = [f for f in required if not final.get(f)]
+        if e.get("address_details_missing") and not addr:
+            return self._say(conv, prefix + [self._tx(conv, "ask_address_all")], out)
+        if missing:
+            if len(missing) == len(required) == 3 or not addr:
+                return self._say(conv, prefix + [self._tx(conv, "ask_address_all")], out)
+            key = {"line1": "ask_line1", "landmark": "ask_landmark", "pincode": "ask_pincode"}[missing[0]]
+            return self._say(conv, prefix + [self._tx(conv, key)], out)
+        if not final.get("pincode") or not final.get("line1"):
+            return self._say(conv, prefix + [self._tx(conv, "ask_address_all")], out)
+        if final.get("pincode") != ents.get("pin_ok"):  # fallback pincode from file: verify too
+            chk = self.tools.call("check_pincode", conv["id"], pincode=final["pincode"])
+            if not (chk["valid"] and chk["serviceable"]):
+                return self._say(conv, prefix + [self._tx(conv, "ask_pincode")], out)
+            ents["pin_ok"] = final["pincode"]
+            self._u(conv, entities=ents)
+        chk2 = self.tools.call("validate_address", conv["id"], line1=final["line1"], landmark=final.get("landmark"), pincode=final["pincode"])
+        if not chk2["ok"] and not ents.get("asked_house_no"):
+            ents["asked_house_no"] = True
+            self._u(conv, entities=ents)
+            return self._say(conv, prefix + [self._tx(conv, "ask_line1")], out)
+        return self._propose(conv, "address", {"line1": final["line1"], "landmark": final.get("landmark"), "pincode": final["pincode"]}, out, prefix)
+
+    # ------------------------------------------------------------------ re-asking
+    def _reask(self, conv: dict) -> str:
+        if (conv["pending"] or {}).get("action"):
+            return self._confirm_prompt(conv)
+        wf, ents, lang = conv.get("workflow"), conv["entities"] or {}, self._lang(conv)
+        if wf == "address":
+            missing = self._expecting(conv)
+            if missing and missing[0] in ("line1", "landmark", "pincode") and (ents.get("address") or {}):
+                return self._tx(conv, {"line1": "ask_line1", "landmark": "ask_landmark", "pincode": "ask_pincode"}[missing[0]])
+            return self._tx(conv, "ask_address_all")
+        if wf == "reschedule":
+            if ents.get("date") and not ents.get("slot"):
+                return self._tx(conv, "ask_slot", day=I.day_label(dt.date.fromisoformat(ents["date"]), lang))
+            return self._tx(conv, "reask_day_slot")
+        return self._tx(conv, "options_generic")
+
+    def _no_promise(self, conv: dict, with_options: bool = True, confirm: bool = False) -> str:
+        opts = (self._confirm_prompt(conv) if confirm else self._tx(conv, "options_generic")) if with_options else ""
+        return self._tx(conv, "no_promise", options=opts).strip()
+
+    # ================================================================== special outcomes
+    def _close_abuse(self, conv: dict, out: list[str]) -> None:
+        self._say(conv, [self._tx(conv, "abuse_close", contact=self.s.support_contact)], out)
+        self._u(conv, pending={}, outcome="closed_abusive", reminder_due_at=None, handoff_due_at=None)
+        self.store.event(conv["id"], conv["awb"], "closed_politely", reason="abusive_message")
+        self._state(conv, "CLOSED")
+
+    def _opt_out(self, conv: dict, out: list[str]) -> None:
+        cid, awb = conv["id"], conv["awb"]
+        ack = self._tx(conv, "opt_out_ack")
+        self._say(conv, [ack], out)  # one confirmation, sent before the flag flips
+        self._u(conv, opted_out=1, pending={}, outcome="opted_out", reminder_due_at=None, handoff_due_at=None, resolved_at=now())
+        self._state(conv, "OPTED_OUT")
+        self.store.event(cid, awb, "opted_out", via="STOP")
+        self.sync_opt_out(conv)
+
+    def sync_opt_out(self, conv: dict) -> bool:
+        """Write the opt-out to the TMS. Local opt-out is already in force; if the TMS is down we retry from the scheduler."""
+        try:
+            self.tools.call("opt_out_customer", conv["id"])
+            return True
+        except (ToolUnavailable, ToolRejected, TMSUnavailable) as e:
+            self.store.event(conv["id"], conv["awb"], "opt_out_sync_pending", error=str(e)[:160])
+            return False
+
+    def _escalate(self, conv: dict, reason: str, out: list[str], key: str = "escalate_ack", context: dict | None = None) -> None:
+        self._say(conv, [self._tx(conv, key)], out) if key else None
+        self.tools.call("escalate_to_human", conv["id"], reason=reason, blocking=True,
+                        context={"workflow": conv.get("workflow"), "entities_keys": sorted((conv["entities"] or {}).keys()),
+                                 "pending_action": (conv["pending"] or {}).get("action"), **(context or {})})
+        conv["state"] = "ESCALATED"
+
+    # ================================================================== ops (human) actions
+    def ops_takeover(self, cid: str, user: str) -> dict:
+        with self._lock(cid):
+            conv = self.store.get(cid)
+            if not conv:
+                raise NotFound(cid)
+            prior = conv["prior_state"] if conv["state"] == "ESCALATED" else conv["state"]
+            self._u(conv, human_owner=user, prior_state=prior, state="ESCALATED", reminder_due_at=None, handoff_due_at=None)
+            self.store.event(cid, conv["awb"], "human_takeover", by=user)
+            self.store.x("UPDATE escalations SET status='taken', owner=? WHERE conv_id=? AND status='open'", (user, cid))
+            self.tools.call("send_message", cid, text=self._tx(conv, "ops_joined"), role="system")
+            return self.store.get(cid)
+
+    def ops_send(self, cid: str, user: str, text: str) -> dict:
+        with self._lock(cid):
+            conv = self.store.get(cid)
+            if not conv:
+                raise NotFound(cid)
+            if conv["human_owner"] != user and conv["human_owner"]:
+                raise ToolRejected("NOT_OWNER", f"conversation is owned by {conv['human_owner']}")
+            if conv["opted_out"]:
+                raise ToolRejected("OPTED_OUT", "customer opted out; no messages may be sent")
+            r = self.tools.call("send_message", cid, text=text, role="ops")
+            self.store.event(cid, conv["awb"], "ops_message", by=user)
+            return r
+
+    def ops_resume(self, cid: str, user: str) -> dict:
+        with self._lock(cid):
+            conv = self.store.get(cid)
+            if not conv:
+                raise NotFound(cid)
+            if conv["opted_out"]:
+                raise ToolRejected("OPTED_OUT", "customer opted out; automation cannot resume")
+            prior = conv.get("prior_state")
+            new = prior if prior and prior not in ("ESCALATED", "OPTED_OUT") else "AWAITING_RESPONSE"
+            self._u(conv, human_owner=None, state=new)
+            self.store.close_escalations(cid, user)
+            self.store.event(cid, conv["awb"], "automation_resumed", by=user, state=new)
+            return self.store.get(cid)
+
+    def ops_close(self, cid: str, user: str, note: str = "") -> dict:
+        with self._lock(cid):
+            conv = self.store.get(cid)
+            if not conv:
+                raise NotFound(cid)
+            self._u(conv, human_owner=None, state="CLOSED", pending={}, reminder_due_at=None, handoff_due_at=None,
+                    outcome=conv.get("outcome") or "closed_by_ops", resolved_at=conv.get("resolved_at") or now())
+            self.store.close_escalations(cid, user)
+            self.store.event(cid, conv["awb"], "closed_by_ops", by=user, note=clean(note, 200))
+            return self.store.get(cid)
+
+    def ops_retry_pending(self, cid: str, user: str) -> list[str]:
+        """Re-run the customer-confirmed pending action (same idempotency key, verified before and after)."""
+        with self._lock(cid):
+            conv = self.store.get(cid)
+            if not conv or not (conv["pending"] or {}).get("action"):
+                raise ToolRejected("NOTHING_PENDING", "no confirmed action to retry")
+            out: list[str] = []
+            self.store.event(cid, conv["awb"], "ops_retry", by=user)
+            self._execute(conv, out)
+            return out
+
+    # ================================================================== scheduler: reminders and hand-off
+    def tick(self, force: bool = False, only: str | None = None) -> dict:
+        res = {"reminders": 0, "handoffs": 0, "opt_out_synced": 0}
+        reminded_now: set[str] = set()
+        nowd = dt.datetime.now(dt.timezone.utc)
+        cutoff = nowd.isoformat(timespec="seconds")
+        flt, fa = (" AND id=?", (only,)) if only else ("", ())
+        rows = self.store.q("SELECT id FROM conversations WHERE reminder_due_at IS NOT NULL AND reminder_sent=0 AND opted_out=0 "
+                            "AND human_owner IS NULL" + ("" if force else " AND reminder_due_at<=?") + flt, ((() if force else (cutoff,)) + fa))
+        for r in rows:
+            with self._lock(r["id"]):
+                conv = self.store.get(r["id"])
+                if conv["state"] not in ACTIVE or conv["reminder_sent"] or conv["opted_out"] or conv["human_owner"]:
+                    continue
+                if conv.get("last_customer_at") and conv.get("last_agent_at") and conv["last_customer_at"] > conv["last_agent_at"]:
+                    continue
+                out: list[str] = []
+                text = self._tx(conv, "reminder", name=conv["customer_first_name"], brand=conv["brand"], item=conv["item"], reask=self._reask(conv))
+                self._u(conv, reminder_sent=1, reminder_due_at=None,
+                        handoff_due_at=(nowd + timedelta(seconds=self.s.handoff_after_reminder_s)).isoformat(timespec="seconds"))
+                self.tools.call("send_message", conv["id"], text=text)
+                self.store.event(conv["id"], conv["awb"], "reminder_sent")
+                res["reminders"] += 1
+                reminded_now.add(conv["id"])
+        rows = self.store.q("SELECT id FROM conversations WHERE handoff_due_at IS NOT NULL AND reminder_sent=1 AND opted_out=0 "
+                            "AND human_owner IS NULL" + ("" if force else " AND handoff_due_at<=?") + flt, ((() if force else (cutoff,)) + fa))
+        for r in rows:
+            with self._lock(r["id"]):
+                conv = self.store.get(r["id"])
+                if conv["state"] not in ACTIVE or conv["id"] in reminded_now:
+                    continue
+                if conv.get("last_customer_at") and conv.get("last_agent_at") and conv["last_customer_at"] > conv["last_agent_at"]:
+                    self._u(conv, handoff_due_at=None)
+                    continue
+                self.tools.call("escalate_to_human", conv["id"], reason="no_reply_after_reminder", blocking=True,
+                                context={"note": "customer did not respond to the opening message or the reminder"})
+                res["handoffs"] += 1
+        for r in self.store.q("SELECT id FROM conversations WHERE opted_out=1 AND outcome='opted_out' AND id NOT IN "
+                              "(SELECT conv_id FROM tool_runs WHERE tool='opt_out_customer' AND status IN ('success','noop'))"):
+            conv = self.store.get(r["id"])
+            if self.sync_opt_out(conv):
+                res["opt_out_synced"] += 1
+        return res

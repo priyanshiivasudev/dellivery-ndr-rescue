@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Delivery chat</title>
+<style>
+  :root{--g:#075e54;--bg:#e5ddd5;--out:#dcf8c6;--in:#fff;--ops:#fff3cd}
+  *{box-sizing:border-box} body{margin:0;font:15px/1.4 system-ui,sans-serif;background:#d9d4cc;height:100vh;display:flex;justify-content:center}
+  .app{width:100%;max-width:520px;height:100vh;display:flex;flex-direction:column;background:var(--bg)}
+  header{background:var(--g);color:#fff;padding:12px 16px;display:flex;gap:12px;align-items:center}
+  .av{width:38px;height:38px;border-radius:50%;background:#25d366;display:grid;place-items:center;font-weight:700}
+  header b{display:block} header small{opacity:.8}
+  #msgs{flex:1;overflow:auto;padding:14px 10px;display:flex;flex-direction:column;gap:6px}
+  .m{max-width:82%;padding:7px 10px;border-radius:8px;white-space:pre-wrap;word-wrap:break-word;box-shadow:0 1px 1px rgba(0,0,0,.12)}
+  .m small{display:block;text-align:right;font-size:11px;color:#667;margin-top:2px}
+  .customer{align-self:flex-end;background:var(--out)} .agent{align-self:flex-start;background:var(--in)}
+  .ops{align-self:flex-start;background:var(--ops)} .system{align-self:center;background:#e1f0f7;font-size:13px;color:#456}
+  .who{font-size:11px;font-weight:600;color:#075e54;margin-bottom:2px}
+  form{display:flex;gap:8px;padding:8px;background:#f0f0f0}
+  input{flex:1;padding:11px 14px;border:0;border-radius:22px;font:inherit;outline:0}
+  button{border:0;background:var(--g);color:#fff;border-radius:22px;padding:0 18px;font:inherit;cursor:pointer}
+  .st{font-size:12px;text-align:center;color:#556;padding:4px}
+</style></head><body>
+<div class="app">
+  <header><div class="av">D</div><div><b id="title">Delivery assistant</b><small id="sub">Dellivery · typically replies instantly</small></div></header>
+  <div id="msgs"></div><div class="st" id="st"></div>
+  <form id="f"><input id="t" autocomplete="off" placeholder="Type a message (English / हिन्दी / Hinglish / தமிழ்)"><button>Send</button></form>
+</div>
+<script>
+const cid = location.pathname.split('/').pop(); let last = 0, sending = false;
+const $ = id => document.getElementById(id), box = $('msgs');
+const ROLE = {agent:'Delivery assistant', ops:'Support team'};
+function add(m){ const d=document.createElement('div'); d.className='m '+m.role;
+  if(ROLE[m.role]){const w=document.createElement('div');w.className='who';w.textContent=ROLE[m.role];d.appendChild(w)}
+  d.appendChild(document.createTextNode(m.text)); const s=document.createElement('small'); s.textContent=new Date(m.at).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}); d.appendChild(s);
+  box.appendChild(d); box.scrollTop=box.scrollHeight; last=Math.max(last,m.id); }
+async function poll(){ try{ const r=await fetch(`/api/chat/${cid}/messages?after=${last}`); if(!r.ok){$('st').textContent='Conversation not found';return}
+  const j=await r.json(); j.messages.forEach(add); $('title').textContent=(j.header.brand||'Delivery')+' delivery';
+  $('st').textContent = j.state==='OPTED_OUT' ? 'You have unsubscribed from messages.' : ''; }catch(e){} }
+$('f').onsubmit = async e => { e.preventDefault(); const v=$('t').value.trim(); if(!v||sending) return; sending=true; $('t').value='';
+  const id = crypto.randomUUID();
+  try{ await fetch(`/api/chat/${cid}/messages`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({text:v,message_id:id})}); }catch(e){ $('st').textContent='Network problem, please resend'; }
+  sending=false; poll(); };
+poll(); setInterval(poll, 2000);
+</script></body></html>

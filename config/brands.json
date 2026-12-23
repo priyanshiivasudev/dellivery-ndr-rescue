@@ -1,0 +1,13 @@
+{
+  "default": {
+    "tone": "friendly",
+    "allowed_actions": ["reattempt", "address", "prepaid", "rto"],
+    "languages": ["en", "hinglish", "hi", "ta"]
+  },
+  "brands": {
+    "Lenskart Lite": {"tone": "formal"},
+    "Bombay Shaving Co": {"tone": "formal"},
+    "Snitch": {"tone": "friendly"},
+    "boAt": {"tone": "friendly", "reminder_after_seconds": 900}
+  }
+}
