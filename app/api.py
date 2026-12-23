@@ -9,6 +9,7 @@ import threading
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -16,6 +17,8 @@ from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Qu
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
+from . import trace
+from .casework import case_summary
 from .config import Settings, get_settings, validate_settings
 from .db import Busy, Store
 from .engine import Agent, NotFound
@@ -24,6 +27,7 @@ from .ingest import EventProcessor
 from .llm import LLMNLU
 from .opsview import conversation_list, metrics
 from .pii import install_log_masking
+from .safety import arm, automation_allowed, automation_state, disarm
 from .tms import TMSClient, TMSError, TMSUnavailable
 from .tools import ToolBox, ToolRejected, ToolUnavailable
 
@@ -54,6 +58,10 @@ class OpsSend(BaseModel):
 
 class OpsNote(BaseModel):
     note: str = ""
+
+
+class Arm(BaseModel):
+    acknowledge: bool = False
 
 
 class Ingest(BaseModel):
@@ -94,6 +102,10 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
     processor = EventProcessor(store, agent, tools, s)
     limiter = SlidingLimiter()
     stop = threading.Event()
+    if s.app_env == "production" and s.automation == "on" and s.storage_ephemeral:
+        log.warning("AUTOMATION=on with ephemeral storage: after a restart, earlier contacts and opt-outs are forgotten")
+    if not automation_allowed(store, s):
+        log.warning("automation is held (mode=%s): webhook and poll events are stored but nobody is contacted", s.automation)
 
     def loop():
         last_poll = 0.0
@@ -110,6 +122,7 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         install_log_masking()
+        trace.configure()
         th = None
         if background if background is not None else True:
             th = threading.Thread(target=loop, daemon=True, name="scheduler")
@@ -284,12 +297,20 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
                     store.event(prev["conv_id"], awb, "duplicate_delivery_ignored", hook_event_id=explicit)
             return {"status": "duplicate_ignored", "event_id": eid}
         processor.submit(eid, "webhook", awb, hook_event_id=explicit, record=ev)  # durable before anything else can fail
+        if not automation_allowed(store, s):
+            processor.process(eid)  # records the hold; contacts nobody
+            return {"status": "held_recovery_mode", "event_id": eid}
         if prev and prev["status"] == "processing":
             return {"status": "in_progress", "event_id": eid}
         bg.add_task(processor.process, eid)
         return {"status": "accepted", "event_id": eid}
 
     # ------------------------------------------------------------------ ops console API
+    def since_days(days: int | None) -> str | None:
+        if not days:
+            return None
+        return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="milliseconds")
+
     def public(conv: dict) -> dict:
         d = {k: v for k, v in conv.items() if k not in ("key_enc", "key_hash", "shipment_ctx")}
         return d
@@ -298,17 +319,19 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
     def ops_list(state: str | None = None, brand: str | None = None, reason: str | None = None, outcome: str | None = None,
                  q: str | None = None, needs_attention: bool = False, language: str | None = None, escalation: str | None = None,
                  writeback: str | None = None, urgent: bool = False, limit: int = Query(100, ge=1, le=500),
+                 queue: str | None = None, days: int | None = Query(None, ge=1, le=365),
                  u: dict = Depends(ops("viewer"))):
         rows = conversation_list(store, brands=u["brands"], state=state, brand=brand, reason=reason, outcome=outcome,
                                  language=language, escalation=escalation, writeback=writeback, q=q,
-                                 needs_attention=needs_attention, urgent=urgent, limit=limit)
+                                 needs_attention=needs_attention, urgent=urgent, limit=limit, queue=queue, since=since_days(days))
         return {"count": len(rows), "conversations": rows}
 
     @app.get("/api/ops/conversations/{cid}")
     def ops_get(cid: str, u: dict = Depends(ops("viewer"))):
         conv = scoped_conv(cid, u)
-        return {"conversation": public(conv), "messages": store.messages(cid), "timeline": store.timeline(cid=cid),
-                "tool_runs": store.tool_runs(cid), "escalations": store.escalations(cid)}
+        messages, runs, escs = store.messages(cid), store.tool_runs(cid), store.escalations(cid)
+        return {"conversation": public(conv), "messages": messages, "timeline": store.timeline(cid=cid), "tool_runs": runs,
+                "escalations": escs, "case": case_summary(conv, messages, runs, escs, s.high_value_inr)}
 
     @app.get("/api/ops/shipments/{awb}/timeline")
     def ops_timeline(awb: str, tms: bool = False, u: dict = Depends(ops("viewer"))):
@@ -391,13 +414,34 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
         res["events_recovered"] = processor.recover()
         return res
 
+    @app.get("/api/ops/status")
+    def ops_status(u: dict = Depends(ops("viewer"))):
+        return {"channel": "simulated", "storage_ephemeral": s.storage_ephemeral, "database": "postgresql" if store.postgres else "sqlite",
+                "automation": automation_state(store, s), "eval_endpoints": s.eval_enabled, "polling": s.poll_enabled}
+
+    @app.post("/api/ops/safety/arm")
+    def ops_arm(body: Arm, u: dict = Depends(ops("admin"))):
+        if s.automation == "off":
+            raise HTTPException(409, "AUTOMATION=off: change the configuration to enable automation")
+        if not body.acknowledge:
+            raise HTTPException(422, "set acknowledge=true after checking opt-outs and unfinished actions")
+        released = arm(store, u["user"])
+        for eid in store.events_due(10, s.event_max_attempts, s.event_stale_s):
+            processor.process(eid)
+        return {"released_events": released, "automation": automation_state(store, s)}
+
+    @app.post("/api/ops/safety/disarm")
+    def ops_disarm(u: dict = Depends(ops("admin"))):
+        disarm(store)
+        return {"automation": automation_state(store, s)}
+
     @app.get("/api/ops/metrics")
-    def ops_metrics(brand: str | None = None, u: dict = Depends(ops("viewer"))):
+    def ops_metrics(brand: str | None = None, days: int | None = Query(None, ge=1, le=365), u: dict = Depends(ops("viewer"))):
         if u["brands"] is not None:
             if brand and brand not in u["brands"]:
                 raise HTTPException(403, "not your brand")
-            return metrics(store, brand or u["brands"])
-        return metrics(store, brand)
+            return metrics(store, brand or u["brands"], since=since_days(days))
+        return metrics(store, brand, since=since_days(days))
 
     # ------------------------------------------------------------------ static pages
     @app.get("/")

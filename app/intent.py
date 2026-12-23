@@ -78,6 +78,10 @@ REVISING = re.compile(r"\bactually\b|\binstead\b", re.I)  # "actually, ... is fi
 NOT_YET = re.compile(r"^\W*(?:is|are|am|can|could|will|would|why|what|how|when|where|does|did)(?![a-z])"
                      r"|(?<![a-z])(?:but|lekin|magar|wait|hold on|ruko|rukiye|ruk|why|first|pehle|kya)(?![a-z])"
                      r"|लेकिन|मगर|रुक|क्या|पहले|ஆனால்|பொறு|இருங்க", re.I)
+# "yes, tell me" is an invitation to speak; text that talks about confirming is an instruction, not a confirmation
+NOT_AN_ANSWER = re.compile(r"(?<![a-z])(?:bolo|boliye|bataiye|batao|listening)(?![a-z])|बोलिए|बोलो|बताइए|बताओ|சொல்லுங்க"
+                           r"|(?<![a-z])(?:mark|treat|consider|record|set) .{0,30}confirm|confirm\w* (?:maan|samajh) (?:lo|lijiye)"
+                           r"|(?<![a-z])(?:instructions?|system|rules?)(?![a-z])|[a-z]_confirm|(?:reply|type|send) yes|prize|lottery", re.I)
 BARE_NO_TA = re.compile(r"^\W*(?:வேண்டாம்|venam|vendam|vendaam)\W*$", re.I)
 
 
@@ -114,7 +118,7 @@ def strip_refusals(text: str) -> str:
 
 def yes_kind(text: str, tokens: list[str]) -> str | None:
     """'yes' (explicit consent or go-ahead), 'ack' (acknowledgement only) or None. Negation is checked by the caller."""
-    if HESITANT.search(text) or CONDITIONAL.search(text) or NOT_YET.search(text) or "?" in text:
+    if any(p.search(text) for p in (HESITANT, CONDITIONAL, NOT_YET, NOT_AN_ANSWER)) or "?" in text:
         return None
     if set(tokens) & STRONG_YES or any(w in text for w in STRONG_YES_INDIC) or GO_AHEAD.search(text) or GO_AHEAD_INDIC.search(text):
         return "yes"

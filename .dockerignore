@@ -1,0 +1,8 @@
+# keep local secrets, data and tooling out of the build context
+.env
+.env.*
+data/
+*.db*
+.venv/
+.git/
+__pycache__/

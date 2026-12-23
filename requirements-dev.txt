@@ -1,2 +1,4 @@
--r requirements.txt
+# test and lint tooling: not installed in the Docker image
+-r requirements.lock
 pytest==9.2.0
+ruff==0.17.8

@@ -147,7 +147,8 @@ class LLMNLU:
         if any(n == "STOP" for n, _ in out.intents) and not N.STOP_PHRASE.search(N.norm(base.text)):
             out.intents = [(n, c) for n, c in out.intents if n != "STOP"] or [("UNRELATED_QUERY", 0.4)]
         # consent is what authorises a write: a model may never supply it when the rules did not see it
-        if not base.has("CONFIRMATION"):
-            out.intents = [(n, c) for n, c in out.intents if n != "CONFIRMATION"] or [("UNRELATED_QUERY", 0.4)]
+        for consent in ("CONFIRMATION", "ACKNOWLEDGEMENT"):  # "ok" + a restated day also confirms, so both are guarded
+            if not base.has(consent):
+                out.intents = [(n, c) for n, c in out.intents if n != consent] or [("UNRELATED_QUERY", 0.4)]
         out.intents.sort(key=lambda x: -x[1])
         return out

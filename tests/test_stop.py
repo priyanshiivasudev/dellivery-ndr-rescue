@@ -1,7 +1,6 @@
 """STOP / opt-out safety: durable first, one acknowledgement, nothing automated afterwards."""
 import threading
 
-import httpx
 import pytest
 
 from app.tools import ToolRejected

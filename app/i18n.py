@@ -354,3 +354,10 @@ T.update({
         "ta": "சரி, பணம் டெலிவரியின் போதே செலுத்தலாம். எந்த நாள் (இன்று முதல் 3 நாட்களுக்குள், ஞாயிறு தவிர) மற்றும் நேரம்: காலை, மதியம் அல்லது மாலை?",
     },
 })
+
+T["ask_landmark_specific"] = {
+    "en": "Which one is it? Please add a name or something that sets the landmark apart, so the courier can find it.",
+    "hinglish": "Kaunsa wala? Landmark ka naam ya koi pehchaan batayein, taaki courier dhoondh sake.",
+    "hi": "कौन सा वाला? कृपया लैंडमार्क का नाम या कोई पहचान बताइए, ताकि कूरियर उसे ढूँढ सके।",
+    "ta": "எது என்று சொல்லுங்கள்: கூரியர் கண்டுபிடிக்க அடையாளத்தின் பெயர் அல்லது குறிப்பு சேருங்கள்.",
+}

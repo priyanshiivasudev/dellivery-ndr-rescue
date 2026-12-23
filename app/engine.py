@@ -12,6 +12,7 @@ import threading
 from contextlib import contextmanager
 from datetime import timedelta
 
+from . import address
 from . import i18n as I
 from . import nlu as N
 from .config import Settings, brand_config
@@ -19,6 +20,7 @@ from .db import Store, TERMINAL, key_hash, customer_hash, encrypt, now
 from .identity import canonical_key, identity, same_ndr
 from .llm import LLMNLU
 from .pii import known_fragments, mask_phone
+from .safety import automation_allowed
 from .tms import TMSError, TMSUnavailable
 from .tools import ToolBox, ToolRejected, ToolUnavailable, clean, norm_state
 
@@ -38,6 +40,9 @@ OUTCOME_FOR = {"reattempt": "reattempt_scheduled", "address": "address_updated",
 PROBLEM = {"house number missing": {"en": "house number missing", "hinglish": "ghar ka number missing", "hi": "घर का नंबर नहीं है", "ta": "வீட்டு எண் இல்லை"},
            "landmark needed": {"en": "landmark needed", "hinglish": "landmark chahiye", "hi": "लैंडमार्क चाहिए", "ta": "அடையாளம் தேவை"},
            "pincode mismatch": {"en": "pincode mismatch", "hinglish": "pincode match nahi hua", "hi": "पिनकोड मेल नहीं खाता", "ta": "பின்கோடு பொருந்தவில்லை"}}
+
+
+FRAUD = re.compile(r"\b(fraud|scam\w*|cheat\w*|dhok[ha]+|fake (delivery|attempt))\b|धोखा|ठगी|மோசடி|ஏமாற்று", re.I)
 
 
 class NotFound(Exception):
@@ -138,6 +143,11 @@ class Agent:
                     if not certain:
                         self._flag_uncertain_repeat(known)
                     return known["id"], []
+                if existing and not known and self._held_by_desk(existing):
+                    # never restart automated contact underneath a human or over an unsettled write
+                    self._flag_once(existing, "new_ndr_while_case_open",
+                                    "a newer NDR arrived while this case is with the desk; the customer was NOT contacted again")
+                    return existing["id"], []
                 if existing and not known:
                     self._supersede(existing, record[0].get("ndr_id"))
                     existing = None
@@ -191,10 +201,16 @@ class Agent:
 
     def _flag_uncertain_repeat(self, conv: dict) -> None:
         """Nobody can tell whether this is a redelivery or a new attempt: do not contact, ask the desk to look."""
-        if not self.store.one("SELECT 1 AS x FROM escalations WHERE conv_id=? AND reason='unidentified_repeat_ndr'", (conv["id"],)):
-            self.store.add_escalation(conv["id"], conv["awb"], "unidentified_repeat_ndr", False,
-                                      {"note": "an NDR without usable identifiers repeated; check whether it is a new attempt"})
-            self.store.event(conv["id"], conv["awb"], "escalated", reason="unidentified_repeat_ndr", blocking=False)
+        self._flag_once(conv, "unidentified_repeat_ndr", "an NDR without usable identifiers repeated; check whether it is a new attempt")
+
+    def _flag_once(self, conv: dict, reason: str, note: str) -> None:
+        if not self.store.one("SELECT 1 AS x FROM escalations WHERE conv_id=? AND reason=?", (conv["id"], reason)):
+            self.store.add_escalation(conv["id"], conv["awb"], reason, False, {"note": note})
+            self.store.event(conv["id"], conv["awb"], "escalated", reason=reason, blocking=False)
+
+    def _held_by_desk(self, conv: dict) -> bool:
+        return bool(conv.get("human_owner")) or conv["state"] in ("ESCALATED", "EXECUTING_ACTION", "VERIFYING_ACTION") or any(
+            r["status"] in ("pending", "unknown") for r in self.store.tool_runs(conv["id"]))
 
     def _supersede(self, conv: dict, new_ndr_id: str) -> None:
         with self._lock(conv["id"]):
@@ -227,7 +243,8 @@ class Agent:
             self.store.event(cid, awb, "unsupported_reason", reason=shown)
             self._u(conv, outcome="needs_review_unsupported_reason", review_flag=f"unsupported_reason:{shown}")
             self.tools.call("escalate_to_human", cid, reason=f"unsupported_reason:{shown}", blocking=True,
-                            context={"note": "NDR reason code has no automated workflow; customer was NOT contacted", "reason_code": shown})
+                            context={"note": "NDR reason code has no automated workflow; customer was NOT contacted", "reason_code": shown,
+                                     "courier_remark": clean(str(ndr.get("courier_remark") or ""), 160)})
             return out
         if not conv.get("contacted_at"):
             self._u(conv, contacted_at=now())
@@ -270,7 +287,7 @@ class Agent:
             text = clean(text, 1000)
             if not text:
                 return []
-            mid = self.store.add_message(cid, "customer", text, conv.get("language"), client_msg_id)
+            self.store.add_message(cid, "customer", text, conv.get("language"), client_msg_id)
             self.store.event(cid, conv["awb"], "message_received", chars=len(text))
             self._u(conv, last_customer_at=now())
             out: list[str] = []
@@ -332,7 +349,7 @@ class Agent:
         names = set(n.names)
         if "PROMPT_INJECTION" in names:
             self.store.event(cid, awb, "prompt_injection_flagged")
-            names.discard("PROMPT_INJECTION")
+            names -= {"PROMPT_INJECTION", "CONFIRMATION", "ACKNOWLEDGEMENT"}  # such a message is never consent
         # customer replied: pending reminders are void
         self.tools.call("cancel_reminders", cid)
 
@@ -343,8 +360,15 @@ class Agent:
         if conv["human_owner"] or conv["state"] == "ESCALATED":
             self.store.event(cid, awb, "message_held_for_human")
             return
+        if conv["state"] in ("EXECUTING_ACTION", "VERIFYING_ACTION"):
+            # we hold the conversation lock, so nobody is executing: an earlier run died mid-action
+            return self._escalate(conv, "action_interrupted", out, key="tms_trouble")
         if "HUMAN_REQUEST" in names:
             return self._escalate(conv, "customer_requested_human", out)
+        if FRAUD.search(N.norm(text)):
+            if not names & ACTIONABLE:
+                return self._escalate(conv, "fraud_concern", out)
+            self._flag_once(conv, "fraud_concern", "the customer raised possible fraud or a false delivery attempt")
         if "UNCLEAR_REFUSAL" in names and conv["state"] not in ("REFUSED", "CLOSED"):
             return self._clarify_refusal(conv, out)
         if "COMPLAINT" in names and not (names & ACTIONABLE):
@@ -363,7 +387,7 @@ class Agent:
 
     # ------------------------------------------------------------------ terminal-state follow-ups
     def _after_terminal(self, conv: dict, n: N.NLU, names: set, out: list[str]) -> None:
-        state, outcome = conv["state"], conv.get("outcome")
+        state, _outcome = conv["state"], conv.get("outcome")
         actionable = names & ACTIONABLE
         if state == "REFUSED" and actionable:  # RTO already confirmed: do not un-do it automatically
             return self._escalate(conv, "request_after_rto", out, key="after_rto")
@@ -536,8 +560,9 @@ class Agent:
         if a == "address":
             lm = I.t("landmark_part", lang, lm=prm["landmark"]) if prm.get("landmark") else ""
             prompt = self._tx(conv, "confirm_address", line1=prm["line1"], landmark=lm, pincode=prm["pincode"])
-            if N.pincode_city_mismatch(conv.get("city"), prm["pincode"]):
-                prompt = f"{self._tx(conv, 'pin_city_check', city=conv['city'])} {prompt}"
+            city = address.city_conflict(conv.get("city"), f"{prm['line1']} {prm.get('landmark') or ''}", prm["pincode"])
+            if city:
+                prompt = f"{self._tx(conv, 'pin_city_check', city=city)} {prompt}"
             return prompt
         if a == "prepaid":
             return self._tx(conv, "confirm_prepaid")
@@ -679,22 +704,26 @@ class Agent:
         addr = dict(ents.get("address", {}))
         e = n.entities
         expecting = self._expecting(conv)
+        conf = dict(ents.get("address_confidence", {}))  # how each part was obtained, never a guess about truth
         for k in ("line1", "landmark", "pincode"):
             if e.get(k):
-                addr[k] = clean(e[k], 200)
+                addr[k] = address.normalize(clean(e[k], 200))
+                conf[k] = "stated"
         raw = clean(n.text, 200)
         if not any(e.get(k) for k in ("line1", "landmark", "pincode", "pincode_bad_format")) and not (n.names & {"ADDRESS_CORRECTION"}):
             # bare answer to a single question
             asked = next((f for f in expecting if f in ("line1", "landmark", "pincode")), None)
             if asked == "landmark":
-                addr["landmark"] = N.LM_SUFFIX.sub("", N.LM_PREFIX.sub("", raw)).strip()[:120]
+                addr["landmark"] = address.normalize(N.LM_SUFFIX.sub("", N.LM_PREFIX.sub("", raw)))[:120]
+                conf["landmark"] = "bare_answer"
             elif asked == "line1" and re.search(r"\d", raw):
-                addr["line1"] = raw
+                addr["line1"] = address.normalize(raw)
+                conf["line1"] = "bare_answer"
         bad_fmt = e.get("pincode_bad_format")
         if bad_fmt:
             addr.pop("pincode", None)
             ents["pin_ok"] = None
-        ents["address"] = addr
+        ents["address"], ents["address_confidence"] = addr, conf
         self._u(conv, entities=ents)
         if bad_fmt:
             self.store.event(conv["id"], conv["awb"], "pincode_rejected", why="format")
@@ -725,6 +754,7 @@ class Agent:
         for f in ("line1", "pincode"):
             if f not in required and not final.get(f) and on_file.get(f):
                 final[f] = on_file[f]
+                conf[f] = "on_file"
         missing = [f for f in required if not final.get(f)]
         if e.get("address_details_missing") and not addr:
             return self._say(conv, prefix + [self._tx(conv, "ask_address_all")], out)
@@ -733,6 +763,12 @@ class Agent:
                 return self._say(conv, prefix + [self._tx(conv, "ask_address_all")], out)
             key = {"line1": "ask_line1", "landmark": "ask_landmark", "pincode": "ask_pincode"}[missing[0]]
             return self._say(conv, prefix + [self._tx(conv, key)], out)
+        # only when the courier asked for a landmark does a generic one leave the problem unsolved
+        if required == ["landmark"] and address.vague_landmark(final.get("landmark")) and not ents.get("asked_landmark_detail"):
+            addr.pop("landmark", None)
+            ents.update(asked_landmark_detail=True, address=addr)
+            self._u(conv, entities=ents)
+            return self._say(conv, prefix + [self._tx(conv, "ask_landmark_specific")], out)
         if not final.get("pincode") or not final.get("line1"):
             return self._say(conv, prefix + [self._tx(conv, "ask_address_all")], out)
         if final.get("pincode") != ents.get("pin_ok"):  # fallback pincode from file: verify too
@@ -741,11 +777,18 @@ class Agent:
                 return self._say(conv, prefix + [self._tx(conv, "ask_pincode")], out)
             ents["pin_ok"] = final["pincode"]
             self._u(conv, entities=ents)
+        if len(final["line1"]) < 4:  # below what the TMS write accepts: ask again, and hand over if it keeps failing
+            addr.pop("line1", None)
+            self._u(conv, entities={**ents, "address": addr, "asked_house_no": True})
+            return self._misunderstood(conv, out, self._tx(conv, "ask_line1"), prefix_key="didnt_understand", prefix=prefix)
         chk2 = self.tools.call("validate_address", conv["id"], line1=final["line1"], landmark=final.get("landmark"), pincode=final["pincode"])
-        if not chk2["ok"] and not ents.get("asked_house_no"):
+        incomplete = conf.get("line1") != "on_file" and address.incomplete_line(final["line1"])
+        if (incomplete or not chk2["ok"]) and not ents.get("asked_house_no"):
             ents["asked_house_no"] = True
             self._u(conv, entities=ents)
             return self._say(conv, prefix + [self._tx(conv, "ask_line1")], out)
+        self.store.event(conv["id"], conv["awb"], "address_proposed",
+                         confidence={f: conf.get(f, "stated") for f in ("line1", "landmark", "pincode") if final.get(f)})
         return self._propose(conv, "address", {"line1": final["line1"], "landmark": final.get("landmark"), "pincode": final["pincode"]}, out, prefix)
 
     # ------------------------------------------------------------------ re-asking
@@ -910,6 +953,8 @@ class Agent:
         nowd = dt.datetime.now(dt.timezone.utc)
         cutoff = nowd.isoformat(timespec="seconds")
         flt, fa = (" AND id=?", (only,)) if only else ("", ())
+        if not automation_allowed(self.store, self.s):  # explicit chats may still be reminded; ingested ones are held
+            flt += " AND COALESCE(source,'') NOT IN ('webhook','poll')"
         rows = self.store.q("SELECT id FROM conversations WHERE reminder_due_at IS NOT NULL AND reminder_sent=0 AND opted_out=0 "
                             "AND human_owner IS NULL" + ("" if force else " AND reminder_due_at<=?") + flt, ((() if force else (cutoff,)) + fa))
         for r in rows:
@@ -922,7 +967,6 @@ class Agent:
                 if self.store.one("SELECT 1 AS x FROM conversations WHERE awb=? AND id!=? AND reminder_sent=1", (conv["awb"], conv["id"])):
                     self._u(conv, reminder_sent=1, reminder_due_at=None)  # one reminder per shipment, across conversations
                     continue
-                out: list[str] = []
                 text = self._tx(conv, "reminder", name=conv["customer_first_name"], brand=conv["brand"], item=conv["item"], reask=self._reask(conv))
                 if self.store.x("UPDATE conversations SET reminder_sent=1, reminder_due_at=NULL, handoff_due_at=?, updated_at=? "
                                 "WHERE id=? AND reminder_sent=0 AND opted_out=0 AND human_owner IS NULL",
@@ -954,8 +998,25 @@ class Agent:
             conv = self.store.get(r["id"])
             if self.sync_opt_out(conv):
                 res["opt_out_synced"] += 1
+        res["interrupted"] = self._flag_interrupted(force=force, only=only)
         res["delivery_checked"] = self.check_deliveries(force=force, only=only)
         return res
+
+    def _flag_interrupted(self, force: bool = False, only: str | None = None, after_s: int = 300) -> int:
+        """A conversation left in an executing state (crash mid-write) is handed to the desk, never re-executed."""
+        cutoff = (dt.datetime.now(dt.timezone.utc) - timedelta(seconds=after_s)).isoformat(timespec="milliseconds")
+        rows = self.store.q("SELECT id FROM conversations WHERE state IN ('EXECUTING_ACTION','VERIFYING_ACTION') AND opted_out=0"
+                            + (" AND id=?" if only else "") + ("" if force else " AND updated_at<=?"),
+                            ((only,) if only else ()) + (() if force else (cutoff,)))
+        n = 0
+        for r in rows:
+            with self._lock(r["id"]):
+                conv = self.store.get(r["id"])
+                if conv["state"] in ("EXECUTING_ACTION", "VERIFYING_ACTION"):
+                    self.tools.call("escalate_to_human", conv["id"], reason="action_interrupted", blocking=True,
+                                    context={"note": "processing stopped during a TMS write; verify in the TMS, then resume"})
+                    n += 1
+        return n
 
     def check_deliveries(self, force: bool = False, only: str | None = None, limit: int = 10, every_s: int = 900) -> int:
         """'Rescued' means the TMS says the shipment was delivered, not merely that the customer agreed to a new attempt.

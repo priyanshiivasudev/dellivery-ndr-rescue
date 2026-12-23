@@ -54,6 +54,10 @@ class Settings:
     max_body_bytes: int
     event_max_attempts: int
     event_stale_s: int  # a 'processing' event older than this is considered crashed and is retried
+    automation: str = "on"  # guarded | on | off: see app/safety.py
+    storage_ephemeral: bool = False  # the database does not survive a restart (shown in the console)
+    llm_price_known: bool = True  # False: no price configured, so AI cost is reported as unavailable, never as zero
+    high_value_inr: float = 2000.0  # COD amount from which an escalation is raised in priority
 
     @property
     def llm_enabled(self) -> bool:
@@ -94,8 +98,8 @@ def get_settings() -> Settings:
         llm_base_url=os.getenv("LLM_BASE_URL") or None,
         llm_model=os.getenv("LLM_MODEL", "claude-haiku-5-5" if not os.getenv("LLM_BASE_URL") else ""),
         # Prices are configuration, not facts baked into code: set them to your contract rates.
-        llm_price_in_usd_per_mtok=float(os.getenv("LLM_PRICE_IN_USD_PER_MTOK", "0.0" if os.getenv("LLM_BASE_URL") else "1.0")),
-        llm_price_out_usd_per_mtok=float(os.getenv("LLM_PRICE_OUT_USD_PER_MTOK", "0.0" if os.getenv("LLM_BASE_URL") else "5.0")),
+        llm_price_in_usd_per_mtok=float(os.getenv("LLM_PRICE_IN_USD_PER_MTOK") or "0"),
+        llm_price_out_usd_per_mtok=float(os.getenv("LLM_PRICE_OUT_USD_PER_MTOK") or "0"),
         usd_inr=float(os.getenv("USD_INR", "85")),
         reminder_after_s=_int("REMINDER_AFTER_SECONDS", 1800),
         handoff_after_reminder_s=_int("HANDOFF_AFTER_REMINDER_SECONDS", 3600),
@@ -117,6 +121,11 @@ def get_settings() -> Settings:
         max_body_bytes=_int("MAX_BODY_BYTES", 65536),
         event_max_attempts=_int("EVENT_MAX_ATTEMPTS", 5),
         event_stale_s=_int("EVENT_STALE_SECONDS", 300),
+        automation=(os.getenv("AUTOMATION") or ("on" if (os.getenv("APP_ENV") or "production").strip().lower() == "development"
+                                                else "guarded")).strip().lower(),
+        storage_ephemeral=_bool("STORAGE_EPHEMERAL", not os.getenv("DATABASE_URL")),
+        llm_price_known=bool(os.getenv("LLM_PRICE_IN_USD_PER_MTOK") and os.getenv("LLM_PRICE_OUT_USD_PER_MTOK")),
+        high_value_inr=float(os.getenv("HIGH_VALUE_INR", "2000")),
     )
 
 
@@ -135,6 +144,8 @@ def validate_settings(s: Settings) -> list[str]:
     (errors if prod else warnings).extend(f"brand config: {p}" for p in brand_config_errors())
     if s.app_env not in ("production", "development"):
         errors.append("APP_ENV must be 'production' or 'development'")
+    if s.automation not in ("guarded", "on", "off"):
+        errors.append("AUTOMATION must be 'guarded', 'on' or 'off'")
     if s.llm_provider not in ("anthropic", "openai"):
         errors.append("LLM_PROVIDER must be 'anthropic' or 'openai' (use 'openai' for Groq and other OpenAI-compatible APIs)")
     if s.llm_api_key:

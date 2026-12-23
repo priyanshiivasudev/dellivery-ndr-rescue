@@ -1,4 +1,3 @@
-import json
 import os
 import sys
 import tempfile
@@ -10,6 +9,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 os.environ.setdefault("SECRET_KEY", "test-secret")
 os.environ.setdefault("APP_ENV", "development")
+os.environ.setdefault("LLM_PRICE_IN_USD_PER_MTOK", "1")  # test figures, not any provider's price
+os.environ.setdefault("LLM_PRICE_OUT_USD_PER_MTOK", "5")
 
 from app.config import get_settings  # noqa: E402
 from app.db import Store  # noqa: E402
@@ -67,7 +68,6 @@ def world():
 def build_client(tmp_path, fake=None, transport_wrap=None, **overrides):
     """A TestClient over the real app, wired to the fake TMS. Settings overrides are applied with dataclasses.replace."""
     import dataclasses
-    import httpx
     from fastapi.testclient import TestClient
     from app.api import create_app
     fake = fake or FakeTMS([ndr(1), ndr(2, "ADDRESS_ISSUE", "Address incomplete, house number missing")])

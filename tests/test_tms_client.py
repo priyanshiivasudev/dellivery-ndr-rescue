@@ -1,4 +1,3 @@
-import json
 
 import httpx
 import pytest
@@ -94,6 +93,6 @@ def test_rate_limiter_sliding_window_never_exceeds_limit():
         lim.acquire()
         stamps.append(t["now"])
     # in any 60s window there are at most 5 calls
-    for i, s in enumerate(stamps):
+    for _i, s in enumerate(stamps):
         assert len([x for x in stamps if s <= x < s + 60]) <= 5
     assert sum(slept) >= 60

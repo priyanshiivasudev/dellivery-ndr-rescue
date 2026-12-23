@@ -5,7 +5,6 @@ import httpx
 import pytest
 
 from app import nlu as N
-from app.tools import ToolUnavailable
 
 TODAY = dt.date(2026, 12, 23)
 

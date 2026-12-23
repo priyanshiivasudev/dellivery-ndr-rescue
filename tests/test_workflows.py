@@ -10,7 +10,7 @@ from conftest import ndr
 def test_reschedule_requires_confirmation_then_writes_exactly_once(world):
     cid, opener = world.start(1)
     assert opener and "Asha" in opener[0]
-    r = world.say(cid, "kal shaam theek hai")[0]
+    world.say(cid, "kal shaam theek hai")[0]
     assert not world.fake.write_log, "must not write before the customer confirms"
     assert world.store.get(cid)["state"] == "AWAITING_CONFIRMATION"
     world.say(cid, "haan sahi hai")
@@ -39,7 +39,6 @@ def test_lost_write_response_does_not_double_book():
         resp = original(req)
         return resp
     fake.lose_response_rate = 0.0
-    seen = {"n": 0}
     real_route = fake._route
 
     def route(method, path, params, body, idem):
@@ -130,7 +129,7 @@ def test_rejection_cancels_pending_action(world):
 
 def test_stop_opts_out_immediately_and_nothing_more_is_sent(world):
     cid, _ = world.start(1)
-    out = world.say(cid, "kal subah")  # pending confirmation + reminder scheduled
+    world.say(cid, "kal subah")  # pending confirmation + reminder scheduled
     stop = world.agent.handle(cid, "STOP")
     assert len(stop) == 1
     conv = world.store.get(cid)

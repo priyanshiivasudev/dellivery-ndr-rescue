@@ -26,6 +26,8 @@ from pathlib import Path
 
 from cryptography.fernet import Fernet, InvalidToken
 
+from . import trace
+
 STATES = ["INITIALIZED", "CONTACTED", "AWAITING_RESPONSE", "COLLECTING_INFORMATION", "VALIDATING", "AWAITING_CONFIRMATION",
           "EXECUTING_ACTION", "VERIFYING_ACTION", "RESOLVED", "REFUSED", "ESCALATED", "OPTED_OUT", "CLOSED"]
 TERMINAL = {"RESOLVED", "REFUSED", "OPTED_OUT", "CLOSED"}
@@ -68,6 +70,8 @@ CREATE TABLE IF NOT EXISTS llm_usage(
   id INTEGER PRIMARY KEY AUTOINCREMENT, conv_id TEXT, in_tokens INTEGER, out_tokens INTEGER, cost_inr REAL, at TEXT);
 -- Opt-out suppression list. Keys are per TMS tenant: one per shipment and one per (hashed) customer phone.
 CREATE TABLE IF NOT EXISTS suppressions(skey TEXT PRIMARY KEY, at TEXT NOT NULL);
+-- Facts about this database itself (when it was created, whether an operator armed automation).
+CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);
 -- Cross-process leases: serialise work on one conversation / shipment without holding a database transaction.
 CREATE TABLE IF NOT EXISTS locks(name TEXT PRIMARY KEY, owner TEXT NOT NULL, expires_at TEXT NOT NULL);
 """
@@ -146,6 +150,7 @@ class Store:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
         self._init_schema()
+        self.x("INSERT OR IGNORE INTO meta(k,v) VALUES('created_at',?)", (now(),))
         # opt-outs recorded before the suppression list existed must keep holding
         self.x("INSERT OR IGNORE INTO suppressions(skey,at) SELECT 'awb:' || key_hash || ':' || awb, COALESCE(updated_at,'') "
                "FROM conversations WHERE opted_out=1 AND key_hash IS NOT NULL")
@@ -230,6 +235,14 @@ class Store:
 
     def now(self) -> str:
         return now()
+
+    def meta_get(self, k: str) -> str | None:
+        row = self.one("SELECT v FROM meta WHERE k=?", (k,))
+        return row["v"] if row else None
+
+    def meta_set(self, k: str, v: str) -> None:
+        self.x("DELETE FROM meta WHERE k=?", (k,))
+        self.x("INSERT INTO meta(k,v) VALUES(?,?)", (k, v))
 
     # ----------------------------------------------------------- cross-process leases
     def lease_acquire(self, name: str, owner: str, ttl_s: float) -> bool:
@@ -348,6 +361,7 @@ class Store:
         return self.one("SELECT * FROM messages WHERE conv_id=? AND client_msg_id=?", (cid, client_msg_id))
 
     def event(self, cid: str | None, awb: str, kind: str, **detail) -> None:
+        trace.emit(cid, kind, detail)
         self.x("INSERT INTO timeline(conv_id,awb,at,kind,detail) VALUES(?,?,?,?,?)",
                (cid, awb, now(), kind, json.dumps(detail, ensure_ascii=False, default=str)))
 
@@ -382,9 +396,11 @@ class Store:
     def escalations(self, cid: str | None = None, status: str | None = None) -> list[dict]:
         sql, args = "SELECT * FROM escalations WHERE 1=1", []
         if cid:
-            sql += " AND conv_id=?"; args.append(cid)
+            sql += " AND conv_id=?"
+            args.append(cid)
         if status:
-            sql += " AND status=?"; args.append(status)
+            sql += " AND status=?"
+            args.append(status)
         return self.q(sql + " ORDER BY id DESC", tuple(args))
 
     def close_escalations(self, cid: str, owner: str | None = None) -> None:
@@ -478,13 +494,15 @@ class Store:
             sql, args = sql + " WHERE status=?", (status,)
         return self.q(sql + " ORDER BY received_at DESC LIMIT ?", (*args, limit))
 
-    def event_counts(self, brands: list[str] | None = None) -> dict:
+    def event_counts(self, brands: list[str] | None = None, since: str | None = None) -> dict:
         """With `brands`, only events that led to a conversation of those brands (a failed event has no brand yet)."""
         out = {k: 0 for k in ("received", "processing", "processed", "failed", "dead")}
-        sql, args = "SELECT status, COUNT(*) n FROM ingest_events", ()
+        sql, args = "SELECT status, COUNT(*) n FROM ingest_events WHERE 1=1", ()
         if brands is not None:
-            sql += f" WHERE conv_id IN (SELECT id FROM conversations WHERE brand IN ({','.join('?' * len(brands)) or 'NULL'}))"
+            sql += f" AND conv_id IN (SELECT id FROM conversations WHERE brand IN ({','.join('?' * len(brands)) or 'NULL'}))"
             args = tuple(brands)
+        if since:
+            sql, args = sql + " AND received_at>=?", (*args, since)
         for r in self.q(sql + " GROUP BY status", args):
             out[r["status"]] = r["n"]
         return out

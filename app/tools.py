@@ -18,6 +18,8 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
+from . import trace
+from .channels import Channel, SimulatedChannel
 from .config import Settings, brand_config
 from .db import Store, TERMINAL, STATES
 from .tms import TMSAmbiguousWrite, TMSClient, TMSError, TMSUnavailable
@@ -161,6 +163,7 @@ class ToolBox:
         self.store, self.s = store, settings
         self._factory = tms_factory or (lambda key: TMSClient(key, settings.tms_base_url))
         self._clients: dict[str, TMSClient] = {}
+        self.channel: Channel = SimulatedChannel()
         self.clock = clock or (lambda: dt.datetime.now(IST))
 
     @staticmethod
@@ -232,6 +235,7 @@ class ToolBox:
 
     # ------------------------------------------------------------------ reads
     def t_get_shipment(self, conv: dict) -> dict:
+        trace.emit(conv["id"], "tms_read", {"tool": "get_shipment"})
         try:
             return self.tms(conv).get_shipment(conv["awb"])
         except TMSError as e:
@@ -322,6 +326,8 @@ class ToolBox:
             if tool != "opt_out_customer":
                 if self.store.get(cid)["opted_out"]:
                     raise ToolRejected("OPTED_OUT", "customer opted out; no further changes")
+                if pre.get("opted_out"):  # the TMS remembers an opt-out even if our own database was reset
+                    raise ToolRejected("OPTED_OUT", "customer is opted out in the TMS; no further changes")
                 if pre.get("status") == "DELIVERED":
                     raise ToolRejected("SHIPMENT_ALREADY_DELIVERED", "shipment is already delivered")
             if guard:
@@ -353,6 +359,7 @@ class ToolBox:
                 finish("failed", resp, "verification_failed")
                 raise ToolUnavailable("VERIFY_FAILED", "TMS state does not reflect the requested change")
             finish("success", resp, result="success_verified")
+            self._note_concurrent_change(conv, tool, pre, resp)
             self._remember(cid, resp)
             return norm_state(resp)
         except TMSError as e:  # a definitive refusal from the TMS
@@ -364,6 +371,18 @@ class ToolBox:
         except ToolRejected as e:
             finish("failed", error=f"{e.code}: {e.message}", result="guard_rejected", code=e.code)
             raise
+
+    def _note_concurrent_change(self, conv: dict, tool: str, pre: dict, post: dict) -> None:
+        """The TMS has no conditional writes, so a change made between our pre-read and write cannot be prevented.
+        What can be seen is a field we did not write moving in that window: tell the desk. A change to the very field
+        we wrote is overwritten without a trace (documented limitation)."""
+        if tool == "opt_out_customer":
+            return
+        moved = [f for f in ("address", "payment_mode", "opted_out")
+                 if f not in self.WATCHED[tool] and f in pre and f in post and pre[f] != post[f]]
+        if moved:
+            self.store.add_escalation(conv["id"], conv["awb"], "concurrent_tms_change", False, {"fields": moved, "during": tool})
+            self.store.event(conv["id"], conv["awb"], "concurrent_tms_change", fields=moved, tool=tool)
 
     @staticmethod
     def _still_applied(tms: TMSClient, awb: str, reached: Callable[[dict], bool]) -> bool:
@@ -447,7 +466,8 @@ class ToolBox:
             self.store.event(conv["id"], conv["awb"], "message_blocked", reason="opted_out_or_takeover")
             raise ToolRejected("BLOCKED", "the conversation may no longer receive this message")
         self.store.update(conv["id"], last_agent_at=_now())
-        self.store.event(conv["id"], conv["awb"], "message_sent", role=role, chars=len(text))
+        sent = self.channel.deliver(conv["id"], mid, text)
+        self.store.event(conv["id"], conv["awb"], "message_sent", role=role, chars=len(text), channel=sent.channel, delivery=sent.status)
         return {"message_id": mid, "text": text}
 
     def t_send_opt_out_ack(self, conv: dict, text: str, role: str = "agent") -> dict:

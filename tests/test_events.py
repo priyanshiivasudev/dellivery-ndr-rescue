@@ -4,8 +4,7 @@ import threading
 import httpx
 import pytest
 
-from conftest import build_client, ndr
-from app.fake_tms import FakeTMS
+from conftest import build_client
 
 
 class Flaky(httpx.BaseTransport):

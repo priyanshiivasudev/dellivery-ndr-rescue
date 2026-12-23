@@ -19,6 +19,12 @@ services:
       # database, then uncomment and paste its internal connection string in the dashboard.
       # - key: DATABASE_URL
       #   sync: false
+      # SQLite here does not survive a restart: the console says so, and automated outreach stays held after every
+      # fresh start until an admin arms it (console button or POST /api/ops/safety/arm). Eval hooks are not affected.
+      - key: STORAGE_EPHEMERAL
+        value: "true"
+      - key: AUTOMATION
+        value: guarded
       - key: TRUST_PROXY
         value: "true"
       - key: EVAL_ENDPOINTS_ENABLED

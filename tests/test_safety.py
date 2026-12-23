@@ -1,4 +1,4 @@
-from app.pii import mask_text, mask_phone, known_fragments
+from app.pii import mask_text, mask_phone
 from app.tools import PROMISE_PATTERNS
 
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 import statistics
 from datetime import datetime, timezone
 
+from .casework import risk_flags
 from .config import brand_config, get_settings
 from .db import Store
 
@@ -25,8 +26,12 @@ BLOCKED = ("EXTERNAL_CHANGE", "SHIPMENT_ALREADY", "OPTED_OUT")  # our own guards
 OPEN_STATES = ("AWAITING_RESPONSE", "COLLECTING_INFORMATION", "AWAITING_CONFIRMATION", "CONTACTED")
 STUCK_CONFIRMATION_MIN = 30
 # highest first: the order of the urgent queue
-PRIORITY = [("tms_outcome_unknown", 90), ("tms_write_failed", 80), ("human_requested", 70), ("abuse_or_complaint", 60),
-            ("repeated_confusion", 50), ("repeated_bad_address", 40), ("stuck_awaiting_confirmation", 30), ("escalated_unowned", 20)]
+PRIORITY = [("tms_outcome_unknown", 90), ("tms_write_failed", 80), ("fraud_concern", 75), ("human_requested", 70),
+            ("concurrent_tms_change", 65), ("abuse_or_complaint", 60), ("unsupported_reason", 55), ("repeated_confusion", 50),
+            ("repeated_delivery_failures", 45), ("repeated_bad_address", 40), ("high_value_cod", 35),
+            ("stuck_awaiting_confirmation", 30), ("escalated_unowned", 20)]
+MIN_SAMPLE = 10  # below this many conversations a percentage is not shown, only the counts
+QUEUES = ("needs_human", "tms_problem", "awaiting_tms", "awaiting_customer", "new", "completed", "opted_out")
 
 
 def _mins(a: str | None, b: str | None) -> float | None:
@@ -48,25 +53,41 @@ def _in(column: str, values) -> tuple[str, tuple]:
     return f"{column} IN ({','.join('?' * len(values)) or 'NULL'})", tuple(values)
 
 
-def _scope(brands: list[str] | None, column: str = "conv_id") -> tuple[str, tuple]:
-    """SQL condition limiting child rows to conversations of the brands (no condition when unfiltered)."""
-    if brands is None:
+def _filter(brands: list[str] | None, since: str | None, until: str | None) -> tuple[str, tuple]:
+    """Condition on the conversations table: brand scope and creation time (UTC ISO strings compare in order)."""
+    parts, args = [], []
+    if brands is not None:
+        cond, a = _in("brand", brands)
+        parts.append(cond)
+        args += a
+    for op, value in ((">=", since), ("<", until)):
+        if value:
+            parts.append(f"created_at{op}?")
+            args.append(value)
+    return " AND ".join(parts) or "1=1", tuple(args)
+
+
+def _scope(brands: list[str] | None, column: str = "conv_id", since: str | None = None, until: str | None = None) -> tuple[str, tuple]:
+    """SQL condition limiting child rows to the conversations in scope (no condition when unfiltered)."""
+    if brands is None and not since and not until:
         return "1=1", ()
-    cond, args = _in("brand", brands)
+    cond, args = _filter(brands, since, until)
     return f"{column} IN (SELECT id FROM conversations WHERE {cond})", args
 
 
-def metrics(store: Store, brand: str | list[str] | None = None) -> dict:
+def metrics(store: Store, brand: str | list[str] | None = None, since: str | None = None, until: str | None = None) -> dict:
     """Funnel metrics. Each stage is a different claim:
     contacted -> responded -> agreed (customer confirmed) -> action attempted -> action confirmed by the TMS
     -> delivered. Only the last one is called 'rescued'."""
     brands = [brand] if isinstance(brand, str) and brand else (list(brand) if brand is not None and brand != "" else None)
-    where, args = ("", ()) if brands is None else (lambda c: (f"WHERE {c[0]}", c[1]))(_in("brand", brands))
+    scope = _filter(brands, since, until)
+    where, args = (f"WHERE {scope[0]}", scope[1]) if scope[1] or brands is not None else ("", ())
     rows = store.q("SELECT id,awb,brand,reason_code,language,state,outcome,workflow,review_flag,contacted_at,resolved_at,"
                    f"last_customer_at,reminder_sent,opted_out,delivered_at FROM conversations {where}", args)
-    cond, cargs = _scope(brands)
+    cond, cargs = _scope(brands, since=since, until=until)
     runs = store.q(f"SELECT conv_id,tool,status,error FROM tool_runs WHERE {cond}", cargs)
-    timeline = store.q(f"SELECT conv_id,kind,detail FROM timeline WHERE kind IN ('customer_confirmed','reminder_sent') AND {cond}", cargs)
+    timeline = store.q("SELECT conv_id,kind,detail FROM timeline WHERE kind IN ('customer_confirmed','reminder_sent','intent_classified') "
+                       f"AND {cond}", cargs)
     cost = store.one("SELECT COALESCE(SUM(cost_inr),0) AS c, COALESCE(SUM(in_tokens),0) AS i, COALESCE(SUM(out_tokens),0) AS o,"
                      f" COUNT(*) AS n FROM llm_usage WHERE {cond}", cargs)
     blocked = {r["conv_id"] for r in store.q(f"SELECT DISTINCT conv_id FROM escalations WHERE blocking=1 AND {cond}", cargs)}
@@ -111,8 +132,16 @@ def metrics(store: Store, brand: str | list[str] | None = None) -> dict:
             d["rescued_pct"] = round(100 * d["rescued"] / d["contacted"], 1)
         return out
 
+    priced = get_settings().llm_price_known
+    spend = cost["c"] if priced or not cost["n"] else None  # unknown price is "unavailable", never zero
+
+    def per(k):
+        return round(spend / k, 4) if spend is not None and k else None
+
     return {
         "brand_filter": brands,
+        "period": {"since": since, "until": until},
+        "language_analytics": _by_language(contacted, timeline, blocked, runs),
         "total_conversations": len(rows),
         "shipments_handled": len({r["awb"] for r in rows}),
         "contacted": n,
@@ -142,11 +171,13 @@ def metrics(store: Store, brand: str | list[str] | None = None) -> dict:
         "time_to_recovery_min": _spread([_mins(r["contacted_at"], r["resolved_at"]) for r in acted]),
         "tms_operations": ops,
         "tool_success_rate_pct": round(100 * ops["successful"] / len(runs), 1) if runs else None,
-        "events": store.event_counts(brands),
-        "llm": {"calls": cost["n"], "tokens_in": cost["i"], "tokens_out": cost["o"], "cost_inr": round(cost["c"], 4)},
-        "ai_cost_per_conversation_inr": round(cost["c"] / n, 4) if n else None,
-        "cost_per_recovery_action_inr": round(cost["c"] / len(acted), 4) if acted else None,
-        "cost_per_rescue_inr": round(cost["c"] / len(delivered), 4) if delivered else None,
+        "events": store.event_counts(brands, since),
+        "ai_price_configured": priced,
+        "llm": {"calls": cost["n"], "tokens_in": cost["i"], "tokens_out": cost["o"],
+                "cost_inr": None if spend is None else round(spend, 4)},
+        "ai_cost_per_conversation_inr": per(n),
+        "cost_per_recovery_action_inr": per(len(acted)),
+        "cost_per_rescue_inr": per(len(delivered)),
         "estimated_rtos_avoided": len(delivered),
         "potential_rto_saved_inr": saved(acted),      # estimate IF every confirmed action ends in delivery
         "estimated_rto_saved_inr": saved(delivered),  # estimate for deliveries the TMS has confirmed
@@ -154,6 +185,50 @@ def metrics(store: Store, brand: str | list[str] | None = None) -> dict:
                         "note": "Savings are estimates: assumed freight cost per RTO, and every delivery counted would otherwise have returned."},
         "by_brand": by("brand"), "by_reason": by("reason_code"), "by_language": by("language"),
     }
+
+
+def _by_language(contacted: list[dict], timeline: list[dict], blocked: set, runs: list[dict]) -> dict:
+    """What happened per language. These count what the system detected and did; they are not accuracy figures."""
+    seen: dict[str, set] = {}
+    confidence: dict[str, list] = {}
+    confirmed = {e["conv_id"] for e in timeline if e["kind"] == "customer_confirmed"}
+    for e in timeline:
+        if e["kind"] == "intent_classified":
+            found = (e["detail"] or {}).get("intents") or []
+            seen.setdefault(e["conv_id"], set()).update(i["intent"] for i in found)
+            confidence.setdefault(e["conv_id"], []).append(max((i["confidence"] for i in found), default=0.0))
+    broken = {r["conv_id"] for r in runs if r["status"] in ("failed", "unknown")}
+    out = {}
+    for lang in sorted({r["language"] or "unknown" for r in contacted}):
+        rows = [r for r in contacted if (r["language"] or "unknown") == lang]
+        ids = {r["id"] for r in rows}
+        count = {"responded": sum(bool(r["last_customer_at"]) for r in rows),
+                 "resolved": sum(r["state"] in ("RESOLVED", "REFUSED") for r in rows),
+                 "refusal_detected": sum(bool(seen.get(i, set()) & {"REFUSAL", "NOT_ORDERED"}) for i in ids),
+                 "confirmed_action": len(ids & confirmed),
+                 "unclear_reply": sum(bool(seen.get(i, set()) & {"ACKNOWLEDGEMENT", "UNCLEAR_REFUSAL"}) for i in ids),
+                 "escalated": len(ids & blocked),
+                 "failed_or_unknown_write": len(ids & broken)}
+        scores = [s for i in ids for s in confidence.get(i, [])]
+        out[lang] = {"contacted": len(rows), **count, "enough_data": len(rows) >= MIN_SAMPLE,
+                     "pct": {k: round(100 * v / len(rows), 1) for k, v in count.items()} if len(rows) >= MIN_SAMPLE else None,
+                     "mean_nlu_confidence": round(sum(scores) / len(scores), 2) if scores else None, "messages_scored": len(scores)}
+    return out
+
+
+def _queue(c: dict, writeback: str) -> str:
+    """The one place an operator should look for this case."""
+    if c["opted_out"]:
+        return "opted_out"
+    if writeback in ("failed", "unknown") and c["state"] != "CLOSED":
+        return "tms_problem"
+    if c["state"] == "ESCALATED":
+        return "needs_human"
+    if writeback in ("pending", "unknown") or c["state"] in ("EXECUTING_ACTION", "VERIFYING_ACTION"):
+        return "awaiting_tms"
+    if c["state"] in ("RESOLVED", "REFUSED", "CLOSED"):
+        return "completed"
+    return "awaiting_customer" if c["last_customer_at"] or c["contacted_at"] else "new"
 
 
 def _writeback(runs: list[dict]) -> str:
@@ -184,13 +259,17 @@ def _status_label(c: dict, writeback: str) -> str:
 def _priority_reasons(c: dict, writeback: str, escalations: list[dict], bad_address: int, now: datetime) -> list[str]:
     found = set()
     live = [e for e in escalations if e["status"] != "resolved"]
-    if c["state"] == "CLOSED" and not live and c["outcome"] != "closed_abusive":
+    if c["state"] == "CLOSED" and not live and c["outcome"] != "closed_abusive" and writeback not in ("unknown", "pending"):
         return []
     if writeback in ("unknown", "pending"):
         found.add("tms_outcome_unknown")
     if writeback == "failed":
         found.add("tms_write_failed")
     reasons = [e["reason"] for e in live]
+    kinds = {r.split(":", 1)[0] for r in reasons}
+    found |= kinds & {"fraud_concern", "concurrent_tms_change", "unsupported_reason"}
+    if live:  # risk factors raise a case already waiting for a person; on their own they are not a problem
+        found |= set(risk_flags(c.get("shipment_ctx"), get_settings().high_value_inr))
     if "customer_requested_human" in reasons:
         found.add("human_requested")
     if "customer_complaint" in reasons or c["outcome"] == "closed_abusive":
@@ -210,11 +289,11 @@ def _priority_reasons(c: dict, writeback: str, escalations: list[dict], bad_addr
 
 def conversation_list(store: Store, *, brands: list[str] | None = None, state=None, brand=None, reason=None, outcome=None,
                       language=None, escalation=None, writeback=None, q=None, needs_attention=False, urgent=False,
-                      limit: int = 100) -> list[dict]:
+                      limit: int = 100, queue=None, since=None) -> list[dict]:
     """`brands` is the caller's authorisation scope; `brand` is a filter chosen in the console."""
     sql = ("SELECT c.id,c.awb,c.brand,c.reason_code,c.state,c.workflow,c.language,c.outcome,c.human_owner,c.customer_first_name,"
            "c.created_at,c.updated_at,c.contacted_at,c.resolved_at,c.last_customer_at,c.last_agent_at,c.misunderstood,"
-           "c.reminder_sent,c.reminder_due_at,c.review_flag,c.opted_out,c.delivered_at,c.pending,"
+           "c.reminder_sent,c.reminder_due_at,c.review_flag,c.opted_out,c.delivered_at,c.pending,c.shipment_ctx,"
            "(SELECT COUNT(*) FROM escalations e WHERE e.conv_id=c.id AND e.status IN ('open','taken')) AS open_escalations,"
            "(SELECT text FROM messages m WHERE m.conv_id=c.id ORDER BY m.id DESC LIMIT 1) AS last_message "
            "FROM conversations c WHERE 1=1")
@@ -230,9 +309,12 @@ def conversation_list(store: Store, *, brands: list[str] | None = None, state=No
     if q:
         sql += " AND (c.awb LIKE ? OR c.id=?)"
         args += [f"%{q}%", q]
+    if since:
+        sql += " AND c.created_at>=?"
+        args.append(since)
     if needs_attention:
         sql += " AND c.state='ESCALATED' AND c.human_owner IS NULL"
-    derived = bool(escalation or writeback or urgent)  # filters computed after the query: apply the limit afterwards
+    derived = bool(escalation or writeback or urgent or queue)  # filters computed after the query: apply the limit afterwards
     rows = store.q(sql + " ORDER BY c.updated_at DESC LIMIT ?", (*args, 5000 if derived else limit))
     if not rows:
         return []
@@ -255,15 +337,17 @@ def conversation_list(store: Store, *, brands: list[str] | None = None, state=No
                  escalation_reason=live[-1] if live else None, status_label=_status_label(c, wb),
                  priority_reasons=_priority_reasons(c, wb, escs.get(c["id"], []), bad.get(c["id"], 0), now),
                  minutes_since_customer=_mins(c["last_customer_at"], now.isoformat()),
-                 minutes_since_agent=_mins(c["last_agent_at"], now.isoformat()), reminder_scheduled=bool(c["reminder_due_at"]))
+                 minutes_since_agent=_mins(c["last_agent_at"], now.isoformat()), reminder_scheduled=bool(c["reminder_due_at"]),
+                 queue=_queue(c, wb))
+        c.pop("shipment_ctx")  # holds the address: used for risk flags only, never returned
         if escalation and escalation not in [e["reason"] for e in escs.get(c["id"], [])]:
             continue
         if writeback and wb != writeback:
             continue
-        if urgent and not c["priority_reasons"]:
+        if (queue and c["queue"] != queue) or (urgent and not c["priority_reasons"]):
             continue
         out.append(c)
     if urgent:
         weight = dict(PRIORITY)
-        out.sort(key=lambda c: -max(weight[r] for r in c["priority_reasons"]))
+        out.sort(key=lambda c: (-max(weight[r] for r in c["priority_reasons"]), -len(c["priority_reasons"])))
     return out[:limit]

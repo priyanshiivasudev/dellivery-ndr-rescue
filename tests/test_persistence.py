@@ -46,7 +46,8 @@ def test_old_database_is_migrated_in_place(tmp_path):
     con = sqlite3.connect(path)
     con.executescript(old)
     con.execute("INSERT INTO conversations(id,awb,state,created_at) VALUES('c1','AWB1','RESOLVED','2026-01-01')")
-    con.commit(); con.close()
+    con.commit()
+    con.close()
     st = Store(path)
     assert st.get("c1")["awb"] == "AWB1" and "delivered_at" in st.get("c1")
     Store(path)  # idempotent

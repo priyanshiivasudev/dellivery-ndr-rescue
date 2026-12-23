@@ -15,10 +15,12 @@ from __future__ import annotations
 
 import logging
 
+from . import trace
 from .config import Settings
 from .db import Store, decrypt, encrypt, key_hash
 from .engine import Agent, NotFound
 from .identity import canonical_key, identity, same_ndr
+from .safety import HELD, automation_allowed
 from .tms import TMSError, TMSUnavailable
 from .tools import ToolBox, ToolError
 
@@ -65,12 +67,16 @@ class EventProcessor:
 
     # ------------------------------------------------------------------ processing
     def process(self, event_id: str) -> str:
-        """Returns: processed | duplicate | busy | waiting_credentials | failed | dead."""
+        """Returns: processed | duplicate | held | busy | waiting_credentials | failed | dead."""
         ev = self.store.event_get(event_id)
         if ev is None:
             return "dead"
         if ev["status"] == "processed":
             return "duplicate"
+        if not automation_allowed(self.store, self.s):
+            self.store.event_defer(event_id, HELD)  # kept, no attempt used; released when an operator arms automation
+            trace.emit(None, "event_held", {"source": ev["source"], "why": HELD})
+            return "held"
         key = decrypt(ev["key_enc"]) if ev.get("key_enc") else self.s.tms_default_key
         if not key:
             # not an attempt: keep the event, retry when credentials exist
@@ -94,11 +100,13 @@ class EventProcessor:
         self.store.event_identity(event_id, ndr_key=conv.get("ndr_key") or (f"ndr:{conv['ndr_id']}" if conv.get("ndr_id") else None),
                                   ident=conv.get("ndr_ident"))
         self.store.event_done(event_id, cid)
+        trace.emit(cid, "event_processed", {"source": ev["source"], "status": "processed"})
         return "processed"
 
     def _failed(self, event_id: str, error: str) -> str:
         outcome = self.store.event_fail(event_id, error, self.s.event_max_attempts)
         log.warning("event %s %s (%s)", event_id, outcome, error)
+        trace.emit(None, "event_failed", {"status": outcome, "code": error})
         return outcome
 
     def recover(self, limit: int = 10) -> int:
@@ -116,12 +124,22 @@ class EventProcessor:
     def poll(self, api_key: str, limit: int, source: str = "poll") -> dict:
         tms = self.tools.client_for_key(api_key)
         kh = key_hash(api_key)
-        started = skipped = failed = 0
+        started = skipped = failed = invalid = 0
         custom = api_key if api_key != self.s.tms_default_key else None
+
+        def counts(**extra) -> dict:
+            return {"started": started, "skipped": skipped, "failed": failed, **({"invalid": invalid} if invalid else {}), **extra}
+
+        if not automation_allowed(self.store, self.s):
+            return counts(held="recovery_mode")
         try:
             for ndr in tms.list_ndr("open"):
                 if started + failed >= limit:
                     break
+                if not (isinstance(ndr, dict) and isinstance(ndr.get("awb"), str) and ndr["awb"]):
+                    invalid += 1  # one bad record must not hide the ones after it
+                    log.warning("poll: skipped an NDR record without a usable awb")
+                    continue
                 eid = self.resolve(ndr["awb"], ndr, api_key=custom)
                 prev = self.store.event_get(eid)
                 known, certain = self.agent._conversation_for_ndr(ndr["awb"], kh, ndr)
@@ -138,6 +156,6 @@ class EventProcessor:
                     skipped += 1
                 else:
                     failed += 1
-        except TMSUnavailable as e:
-            return {"started": started, "skipped": skipped, "failed": failed, "error": str(e)[:120]}
-        return {"started": started, "skipped": skipped, "failed": failed}
+        except (TMSUnavailable, TMSError) as e:
+            return counts(error=str(e)[:120])
+        return counts()

@@ -21,7 +21,6 @@ import argparse
 import dataclasses
 import json
 import os
-import re
 import statistics
 import sys
 import tempfile

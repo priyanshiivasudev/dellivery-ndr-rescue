@@ -116,6 +116,7 @@ class TMSClient:
         last = "no attempt"
         throttled = 0
         attempt = 0
+        maybe_applied = False  # an earlier try of this request may have reached the server
         while attempt <= self.max_retries:
             self.limiter.acquire()
             self.stats["calls"] += 1
@@ -124,10 +125,14 @@ class TMSClient:
             except (httpx.TimeoutException, httpx.TransportError) as e:
                 last = f"transport error: {type(e).__name__}"
                 log.warning("tms %s %s -> %s (attempt %d)", method, path.split("?")[0], last, attempt)
+                maybe_applied = True
                 self._backoff(attempt)
                 attempt += 1
                 continue
-            if r.status_code == 429 and throttled < 20:
+            if r.status_code == 429:
+                if throttled >= 20:  # still throttled: this is unavailability, never a definitive refusal
+                    last = "429 rate limited"
+                    break
                 throttled += 1
                 try:
                     ra = float(r.headers.get("Retry-After", "1"))
@@ -139,6 +144,7 @@ class TMSClient:
             if r.status_code >= 500:
                 last = f"HTTP {r.status_code}"
                 log.warning("tms %s %s -> %s (attempt %d)", method, path.split("?")[0], last, attempt)
+                maybe_applied = True
                 self._backoff(attempt)
                 attempt += 1
                 continue
@@ -147,10 +153,17 @@ class TMSClient:
             except ValueError:
                 data = {}
             if 200 <= r.status_code < 300:
+                if not write and (not isinstance(data, dict) or not data):  # never act on a state we could not read
+                    last = f"HTTP {r.status_code} without a readable body"
+                    self._backoff(attempt)
+                    attempt += 1
+                    continue
                 if r.headers.get("idempotent-replay", "").lower() == "true":
                     self.stats["replays"] += 1
                 return data
             err = (data or {}).get("error", {}) if isinstance(data, dict) else {}
+            if write and maybe_applied:  # the earlier try may have succeeded: the caller must read the shipment back
+                raise TMSAmbiguousWrite(f"HTTP {r.status_code} after an unanswered attempt", idem_key)
             raise TMSError(err.get("code", f"HTTP_{r.status_code}"), err.get("message", r.text[:200]), r.status_code)
         if write:
             raise TMSAmbiguousWrite(f"write outcome unknown after {self.max_retries + 1} attempts ({last})", idem_key)

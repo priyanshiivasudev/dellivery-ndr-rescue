@@ -101,7 +101,8 @@ def probe_pending(rows: list[dict]) -> dict:
 
 def _prf(v: collections.Counter) -> dict:
     pct = lambda a, b: round(100 * a / b, 1) if b else None
-    return {"precision_pct": pct(v["tp"], v["tp"] + v["fp"]), "recall_pct": pct(v["tp"], v["tp"] + v["fn"]), "positives": v["tp"] + v["fn"],
+    return {"precision_pct": pct(v["tp"], v["tp"] + v["fp"]), "recall_pct": pct(v["tp"], v["tp"] + v["fn"]),
+            "f1_pct": pct(2 * v["tp"], 2 * v["tp"] + v["fp"] + v["fn"]), "positives": v["tp"] + v["fn"],
             "confusion": {k: v[k] for k in ("tp", "fp", "fn", "tn")}}
 
 
@@ -139,7 +140,7 @@ def main():
     os.environ.setdefault("SECRET_KEY", "eval-secret")
     data = json.loads((ROOT / "eval" / "datasets" / f"{a.set}.json").read_text(encoding="utf-8"))
     by_lang, by_reason, failures = collections.defaultdict(lambda: [0, 0]), collections.defaultdict(lambda: [0, 0]), []
-    unexpected_writes, writing_cases = [], 0
+    unexpected_writes, _writing_cases = [], 0
     for i, c in enumerate(data["scenarios"], start=1):
         bad, extra = run_scenario(i, c)
         if extra:
