@@ -1,10 +1,14 @@
 """HTTP surface: eval hooks, customer chat, TMS webhook, ops console API, static pages."""
 from __future__ import annotations
 
+import hmac
+import json
 import logging
+import re
 import statistics
 import threading
 import time
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -14,9 +18,10 @@ from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Qu
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
-from .config import Settings, get_settings
-from .db import Store, key_hash
+from .config import Settings, get_settings, validate_settings
+from .db import Store
 from .engine import Agent, NotFound
+from .ingest import EventProcessor, event_id_for
 from .llm import LLMNLU
 from .pii import install_log_masking
 from .tms import TMSClient, TMSError, TMSUnavailable
@@ -25,6 +30,7 @@ from .tools import ToolBox, ToolRejected, ToolUnavailable
 log = logging.getLogger("api")
 STATIC = Path(__file__).parent / "static"
 RANK = {"viewer": 1, "agent": 2, "admin": 3}
+CID_RE = re.compile(r"[0-9a-f]{32}")  # conversation ids are 128-bit random values: they act as bearer credentials
 RESCUE_OUTCOMES = ("reattempt_scheduled", "address_updated", "switched_to_prepaid", "address_updated+reattempt_scheduled")
 RTO_SAVING_INR = 175  # midpoint of the INR 150-200 two-way freight cost quoted in the brief
 
@@ -57,13 +63,38 @@ class Ingest(BaseModel):
     tms_api_key: str | None = None
 
 
+class SlidingLimiter:
+    """In-memory sliding-window limiter for the public endpoints (single-instance, see README)."""
+
+    def __init__(self):
+        self._hits: dict[str, deque] = defaultdict(deque)
+        self._lock = threading.Lock()
+
+    def allow(self, key: str, limit: int, window: float = 60.0) -> bool:
+        t = time.monotonic()
+        with self._lock:
+            if len(self._hits) > 20000:
+                self._hits.clear()
+            q = self._hits[key]
+            while q and q[0] <= t - window:
+                q.popleft()
+            if len(q) >= limit:
+                return False
+            q.append(t)
+            return True
+
+
 def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TMSClient] | None = None,
                llm: LLMNLU | None = None, background: bool | None = None) -> FastAPI:
     s = settings or get_settings()
+    for w in validate_settings(s):  # raises ConfigError (startup fails) for unsafe production config
+        log.warning("config: %s", w)
     store = Store(s.db_path)
     tools = ToolBox(store, s, tms_factory)
     llm = llm if llm is not None else (LLMNLU(store, s) if s.llm_enabled else None)
     agent = Agent(store, tools, s, llm)
+    processor = EventProcessor(store, agent, tools, s)
+    limiter = SlidingLimiter()
     stop = threading.Event()
 
     def loop():
@@ -71,34 +102,12 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
         while not stop.wait(15):
             try:
                 agent.tick()
+                processor.recover()
                 if s.poll_enabled and s.tms_default_key and time.time() - last_poll > s.poll_interval_s:
                     last_poll = time.time()
-                    ingest(s.tms_default_key, 10)
+                    processor.poll(s.tms_default_key, 10)
             except Exception:  # never let the scheduler die
                 log.exception("scheduler iteration failed")
-
-    def ingest(api_key: str, limit: int) -> dict:
-        tms = tools.client_for_key(api_key)
-        kh = key_hash(api_key)
-        started = skipped = 0
-        try:
-            for ndr in tms.list_ndr("open"):
-                if started >= limit:
-                    break
-                if store.one("SELECT id FROM conversations WHERE awb=? AND key_hash=?", (ndr["awb"], kh)):
-                    skipped += 1
-                    continue
-                if store.seen_webhook(f"poll:{ndr['ndr_id']}"):
-                    skipped += 1
-                    continue
-                try:
-                    agent.start(ndr["awb"], api_key, source="poll")
-                    started += 1
-                except (NotFound, TMSError, TMSUnavailable) as e:
-                    log.warning("could not start conversation: %s", type(e).__name__)
-        except TMSUnavailable as e:
-            return {"started": started, "skipped": skipped, "error": str(e)}
-        return {"started": started, "skipped": skipped}
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -112,6 +121,39 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
 
     app = FastAPI(title="Dellivery NDR Rescue", lifespan=lifespan)
     app.state.agent, app.state.store, app.state.tools, app.state.settings = agent, store, tools, s
+    app.state.processor = processor
+
+    # ------------------------------------------------------------------ transport security
+    @app.middleware("http")
+    async def security(request: Request, call_next):
+        cl = request.headers.get("content-length")
+        if cl and cl.isdigit() and int(cl) > s.max_body_bytes:
+            return JSONResponse({"error": "request body too large"}, status_code=413)
+        resp = await call_next(request)
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["Referrer-Policy"] = "no-referrer"
+        resp.headers["X-Frame-Options"] = "DENY"
+        resp.headers["Content-Security-Policy"] = ("default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                                                   "style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'")
+        if request.url.path.startswith(("/api/", "/chat/")):
+            resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    def client_ip(request: Request) -> str:
+        if s.trust_proxy:
+            fwd = request.headers.get("x-forwarded-for", "")
+            if fwd:
+                return fwd.split(",")[-1].strip() or "unknown"  # last hop = the address our proxy saw
+        return request.client.host if request.client else "unknown"
+
+    def limit_public(request: Request, cid: str | None = None) -> None:
+        if not limiter.allow(f"ip:{client_ip(request)}", s.public_rate_per_min) or \
+                (cid is not None and not limiter.allow(f"cid:{cid}", s.conv_rate_per_min)):
+            raise HTTPException(429, "too many requests", headers={"Retry-After": "30"})
+
+    def valid_cid(cid: str) -> None:
+        if not CID_RE.fullmatch(cid):  # also avoids touching the DB for junk ids
+            raise HTTPException(404, "not found")
 
     # ------------------------------------------------------------------ auth
     def ops(min_role: str):
@@ -146,7 +188,8 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
     # ------------------------------------------------------------------ eval hooks (flag-gated, exact schemas)
     if s.eval_enabled:
         @app.post("/api/eval/conversations")
-        def eval_start(body: EvalStart):
+        def eval_start(body: EvalStart, request: Request):
+            limit_public(request)
             try:
                 cid, msgs = agent.start(body.awb, body.tms_api_key, source="eval")
             except Exception as e:
@@ -154,7 +197,9 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
             return {"conversation_id": cid, "messages": [{"text": m} for m in msgs]}
 
         @app.post("/api/eval/conversations/{cid}/messages")
-        def eval_message(cid: str, body: EvalMessage):
+        def eval_message(cid: str, body: EvalMessage, request: Request):
+            valid_cid(cid)
+            limit_public(request, cid)
             try:
                 replies = agent.handle(cid, body.text, body.message_id)
             except Exception as e:
@@ -174,7 +219,9 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
         return {"conversation_id": cid, "chat_url": f"/chat/{cid}", "messages": [{"text": m} for m in msgs]}
 
     @app.get("/api/chat/{cid}/messages")
-    def chat_messages(cid: str, after: int = 0):
+    def chat_messages(cid: str, request: Request, after: int = 0):
+        valid_cid(cid)
+        limit_public(request, cid)
         conv = store.get(cid)
         if not conv:
             raise HTTPException(404, "not found")
@@ -182,32 +229,50 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
                 "header": {"brand": conv["brand"], "language": conv["language"]}}
 
     @app.post("/api/chat/{cid}/messages")
-    def chat_send(cid: str, body: EvalMessage):
+    def chat_send(cid: str, body: EvalMessage, request: Request):
+        valid_cid(cid)
+        limit_public(request, cid)
         try:
             replies = agent.handle(cid, body.text, body.message_id)
         except Exception as e:
             err(e)
         return {"messages": [{"text": m} for m in replies]}
 
-    # ------------------------------------------------------------------ TMS webhook (dedupes, then starts a conversation)
+    # ------------------------------------------------------------------ TMS webhook (authenticated, durable, idempotent)
+    def check_webhook_auth(provided: str | None) -> None:
+        secret = s.webhook_secret
+        if not secret:
+            if s.app_env == "development":
+                return  # explicit local-development convenience; never reachable in production (the default env)
+            raise HTTPException(503, "webhook authentication is not configured")
+        if not provided or not hmac.compare_digest(provided.encode(), secret.encode()):
+            raise HTTPException(401, "invalid webhook credentials")
+
     @app.post("/api/webhooks/tms")
     async def tms_webhook(request: Request, bg: BackgroundTasks, x_webhook_secret: str | None = Header(default=None)):
-        import os
-        secret = os.getenv("WEBHOOK_SECRET")
-        if secret and x_webhook_secret != secret:
-            raise HTTPException(401, "bad webhook secret")
-        body = await request.json()
-        ev = body.get("data", body) if isinstance(body, dict) else {}
-        awb = ev.get("awb")
-        event_id = str(body.get("event_id") or ev.get("ndr_id") or awb)
-        if not awb:
-            raise HTTPException(422, "awb missing")
-        if store.seen_webhook(f"hook:{event_id}"):
-            return {"status": "duplicate_ignored"}
-        if not s.tms_default_key:
-            raise HTTPException(503, "no default TMS key configured")
-        bg.add_task(lambda: agent.start(awb, s.tms_default_key, source="webhook"))
-        return {"status": "accepted"}
+        check_webhook_auth(x_webhook_secret)
+        raw = await request.body()
+        if len(raw) > s.max_body_bytes:
+            raise HTTPException(413, "request body too large")
+        try:
+            body = json.loads(raw or b"{}")
+        except ValueError:
+            raise HTTPException(422, "body must be JSON")
+        ev = (body.get("data") if isinstance(body, dict) and isinstance(body.get("data"), dict) else body) if isinstance(body, dict) else {}
+        awb = ev.get("awb") if isinstance(ev, dict) else None
+        if not isinstance(awb, str) or not (3 <= len(awb) <= 64):
+            raise HTTPException(422, "awb missing or invalid")
+        explicit = body.get("event_id") if isinstance(body.get("event_id"), (str, int)) else None
+        ndr_id = ev.get("ndr_id") if isinstance(ev.get("ndr_id"), str) else None
+        eid = event_id_for(ndr_id, awb, str(explicit)[:100] if explicit is not None else None)
+        prev = store.event_get(eid)
+        if prev and prev["status"] == "processed":
+            return {"status": "duplicate_ignored", "event_id": eid}
+        processor.submit(eid, "webhook", awb)  # durable before anything else can fail
+        if prev and prev["status"] == "processing":
+            return {"status": "in_progress", "event_id": eid}
+        bg.add_task(processor.process, eid)
+        return {"status": "accepted", "event_id": eid}
 
     # ------------------------------------------------------------------ ops console API
     def public(conv: dict) -> dict:
@@ -293,11 +358,23 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
         key = body.tms_api_key or s.tms_default_key
         if not key:
             raise HTTPException(400, "no TMS API key supplied and none configured")
-        return ingest(key, body.limit)
+        return processor.poll(key, body.limit, source="console")
+
+    @app.get("/api/ops/events")
+    def ops_events(status: str | None = None, limit: int = Query(100, le=500), _: dict = Depends(ops("viewer"))):
+        return {"counts": store.event_counts(), "events": store.events(status, limit)}
+
+    @app.post("/api/ops/events/{event_id}/retry")
+    def ops_event_retry(event_id: str, _: dict = Depends(ops("admin"))):
+        if not store.event_reset(event_id):
+            raise HTTPException(409, "event is not in a retryable (failed/dead) state")
+        return {"status": processor.process(event_id)}
 
     @app.post("/api/ops/tick")
     def ops_tick(force: bool = False, _: dict = Depends(ops("admin"))):
-        return agent.tick(force=force)
+        res = agent.tick(force=force)
+        res["events_recovered"] = processor.recover()
+        return res
 
     @app.get("/api/ops/metrics")
     def ops_metrics(brand: str | None = None, _: dict = Depends(ops("viewer"))):
@@ -332,46 +409,77 @@ def _mins(a: str | None, b: str | None) -> float | None:
 
 
 def metrics(store: Store, brand: str | None = None) -> dict:
+    """Funnel metrics. Each stage is a different claim:
+    contacted -> responded -> agreed (customer confirmed an action) -> recovery_actions (TMS write verified)
+    -> attempt_scheduled (subset: a new delivery attempt is booked) -> delivered_confirmed (TMS reports DELIVERED).
+    Only the last one is called 'rescued'; an agreed or scheduled attempt is not a rescued shipment."""
     where, args = ("WHERE brand=?", (brand,)) if brand else ("", ())
-    rows = store.q(f"SELECT id,brand,reason_code,state,outcome,contacted_at,resolved_at,last_customer_at,reminder_sent,opted_out FROM conversations {where}", args)
+    rows = store.q(f"SELECT id,brand,reason_code,state,outcome,workflow,review_flag,contacted_at,resolved_at,last_customer_at,reminder_sent,"
+                   f"opted_out,delivered_at FROM conversations {where}", args)
     contacted = [r for r in rows if r["contacted_at"]]
-    rescued = [r for r in contacted if r["outcome"] in RESCUE_OUTCOMES]
+    acted = [r for r in contacted if r["outcome"] in RESCUE_OUTCOMES]
+    scheduled = [r for r in acted if "reattempt_scheduled" in r["outcome"]]
+    delivered = [r for r in acted if r["delivered_at"]]
     rto = [r for r in contacted if r["outcome"] == "rto_confirmed"]
-    ttr = sorted(m for m in (_mins(r["contacted_at"], r["resolved_at"]) for r in rescued) if m is not None)
+    ids = {r["id"] for r in contacted}
+    agreed = {e["conv_id"] for e in store.q("SELECT DISTINCT conv_id FROM timeline WHERE kind='customer_confirmed'")} & ids
+    agreed_reattempt = {e["conv_id"] for e in store.q(
+        "SELECT DISTINCT conv_id FROM timeline WHERE kind='customer_confirmed' AND json_extract(detail,'$.action')='reattempt'")} & ids
+    ttr = sorted(m for m in (_mins(r["contacted_at"], r["resolved_at"]) for r in acted) if m is not None)
     esc = [r for r in contacted if store.one("SELECT 1 AS x FROM escalations WHERE conv_id=? AND blocking=1", (r["id"],))]
     runs = store.q("SELECT status FROM tool_runs")
     ok_runs = [r for r in runs if r["status"] in ("success", "noop")]
     cost = store.one("SELECT COALESCE(SUM(cost_inr),0) AS c, COALESCE(SUM(in_tokens),0) AS i, COALESCE(SUM(out_tokens),0) AS o, COUNT(*) AS n FROM llm_usage")
+    review = [r for r in rows if r["workflow"] == "human_review"]
     n = len(contacted)
+
+    def pct(k):
+        return round(100 * k / n, 1) if n else 0.0
 
     def by(field):
         out = {}
         for r in contacted:
-            d = out.setdefault(r[field] or "unknown", {"contacted": 0, "rescued": 0})
+            d = out.setdefault(r[field] or "unknown", {"contacted": 0, "recovery_actions": 0, "rescued": 0})
             d["contacted"] += 1
-            d["rescued"] += r["outcome"] in RESCUE_OUTCOMES
+            d["recovery_actions"] += r["outcome"] in RESCUE_OUTCOMES
+            d["rescued"] += bool(r["delivered_at"]) and r["outcome"] in RESCUE_OUTCOMES
         for d in out.values():
+            d["recovery_action_pct"] = round(100 * d["recovery_actions"] / d["contacted"], 1)
             d["rescued_pct"] = round(100 * d["rescued"] / d["contacted"], 1)
         return out
 
+    reasons: dict[str, int] = {}
+    for r in review:
+        reasons[r["review_flag"] or "unsupported_reason:unknown"] = reasons.get(r["review_flag"] or "unsupported_reason:unknown", 0) + 1
     return {
         "contacted": n,
         "responded": len([r for r in contacted if r["last_customer_at"]]),
+        "agreed_to_action": len(agreed),
+        "agreed_to_new_attempt": len(agreed_reattempt),
+        "attempt_scheduled": len(scheduled),
+        "recovery_actions": len(acted),
+        "recovery_action_pct": pct(len(acted)),
+        "delivered_confirmed": len(delivered),
+        "rescued": len(delivered),
+        "rescued_pct": pct(len(delivered)),
+        "rescue_evidence": "TMS shipment status DELIVERED after a recovery action; the sandbox TMS exposes no delivered event, so this stays 0 there",
         "resolved": len([r for r in contacted if r["state"] in ("RESOLVED", "REFUSED")]),
-        "rescued": len(rescued),
-        "rescued_pct": round(100 * len(rescued) / n, 1) if n else 0.0,
         "rto_confirmed": len(rto),
         "escalated": len(esc),
-        "escalation_rate_pct": round(100 * len(esc) / n, 1) if n else 0.0,
+        "escalation_rate_pct": pct(len(esc)),
+        "needs_review_unsupported_reason": {"count": len(review), "by_reason": reasons},
         "opted_out": len([r for r in contacted if r["opted_out"]]),
         "no_reply_reminded": len([r for r in contacted if r["reminder_sent"]]),
         "open": len([r for r in contacted if r["state"] in ("AWAITING_RESPONSE", "COLLECTING_INFORMATION", "AWAITING_CONFIRMATION", "CONTACTED")]),
         "time_to_resolve_min": {"median": round(statistics.median(ttr), 2) if ttr else None,
                                 "p90": round(ttr[int(0.9 * (len(ttr) - 1))], 2) if ttr else None},
         "tool_success_rate_pct": round(100 * len(ok_runs) / len(runs), 1) if runs else None,
+        "events": store.event_counts(),
         "llm": {"calls": cost["n"], "tokens_in": cost["i"], "tokens_out": cost["o"], "cost_inr": round(cost["c"], 4)},
-        "cost_per_rescue_inr": round(cost["c"] / len(rescued), 4) if rescued else None,
-        "estimated_rto_saved_inr": len(rescued) * RTO_SAVING_INR,
+        "cost_per_recovery_action_inr": round(cost["c"] / len(acted), 4) if acted else None,
+        "cost_per_rescue_inr": round(cost["c"] / len(delivered), 4) if delivered else None,
+        "potential_rto_saved_inr": len(acted) * RTO_SAVING_INR,  # if every recovered shipment is delivered
+        "estimated_rto_saved_inr": len(delivered) * RTO_SAVING_INR,  # only with delivery evidence
         "by_brand": by("brand"), "by_reason": by("reason_code"),
     }
 

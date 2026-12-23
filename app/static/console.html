@@ -63,8 +63,11 @@ async function api(path,opt={}){const h={'content-type':'application/json'};if(l
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const ago=t=>{if(!t)return'';const m=(Date.now()-new Date(t))/60000;return m<1?'now':m<60?Math.round(m)+'m':m<1440?Math.round(m/60)+'h':Math.round(m/1440)+'d'};
 async function loadMetrics(){try{const m=await api('/api/ops/metrics');const t=m.time_to_resolve_min;
-  const c=[['Contacted',m.contacted],['Responded',m.responded],['Resolved',m.resolved],['Rescued',m.rescued],['Rescued %',m.rescued_pct+'%'],['RTO confirmed',m.rto_confirmed],['Escalated',m.escalated],['Opted out',m.opted_out],
-   ['Median time to resolve',t.median==null?'–':t.median+' min'],['AI cost / rescue',m.cost_per_rescue_inr==null?'–':'₹'+m.cost_per_rescue_inr],['Est. RTO saved','₹'+m.estimated_rto_saved_inr]];
+  const ev=m.events||{},nr=m.needs_review_unsupported_reason||{count:0};
+  const c=[['Contacted',m.contacted],['Responded',m.responded],['Agreed to an action',m.agreed_to_action],['New attempt scheduled',m.attempt_scheduled],['Recovery actions verified in TMS',m.recovery_actions],
+   ['Delivered (rescued, TMS-confirmed)',m.rescued+' ('+m.rescued_pct+'%)'],['RTO confirmed',m.rto_confirmed],['Escalated',m.escalated],['Needs review: unknown reason',nr.count],['Opted out',m.opted_out],
+   ['Events failed / dead',(ev.failed||0)+' / '+(ev.dead||0)],['Median time to action',t.median==null?'–':t.median+' min'],['AI cost / recovery action',m.cost_per_recovery_action_inr==null?'–':'₹'+m.cost_per_recovery_action_inr],
+   ['Potential RTO saved','₹'+m.potential_rto_saved_inr],['Confirmed RTO saved','₹'+m.estimated_rto_saved_inr]];
   $('cards').innerHTML=c.map(([a,b])=>`<div class="card"><b>${b}</b><span>${a}</span></div>`).join('');
   const bs=Object.keys(m.by_brand); const cur=$('fbrand').value; if($('fbrand').options.length<=1){$('fbrand').innerHTML='<option value="">All brands</option>'+bs.map(b=>`<option>${esc(b)}</option>`).join('');$('fbrand').value=cur}
   $('role').textContent='';}catch(e){$('cards').innerHTML=`<div class="card"><span>${esc(e.message)}</span></div>`}}

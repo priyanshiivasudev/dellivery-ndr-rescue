@@ -10,7 +10,7 @@ from app.llm import LLMNLU
 
 
 def agent_with_llm(world, handler):
-    s = dataclasses.replace(world.settings, anthropic_key="sk-test-not-real")
+    s = dataclasses.replace(world.settings, llm_api_key="sk-test-not-real")
     llm = LLMNLU(world.store, s, transport=httpx.MockTransport(handler))
     return Agent(world.store, world.tools, s, llm)
 
@@ -98,7 +98,7 @@ def test_llm_cost_is_recorded(world):
 
 
 def test_openai_compatible_provider_works_and_fails_closed(world):
-    s = dataclasses.replace(world.settings, anthropic_key="free-key", llm_provider="openai", llm_base_url="https://free.example/v1", llm_model="m")
+    s = dataclasses.replace(world.settings, llm_api_key="free-key", llm_provider="openai", llm_base_url="https://free.example/v1", llm_model="m")
     seen = {}
 
     def good(req):

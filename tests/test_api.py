@@ -70,10 +70,12 @@ def test_ops_console_data_and_secrets_never_exposed(client):
     assert "super-secret-key" not in detail.text and "key_enc" not in detail.text
     assert detail.json()["timeline"] and detail.json()["messages"]
     m = client.get("/api/ops/metrics", headers=H).json()
-    assert m["contacted"] == 1 and m["rescued"] == 0
+    assert m["contacted"] == 1 and m["recovery_actions"] == 0
     client.post(f"/api/eval/conversations/{cid}/messages", json={"text": "haan"})
     m = client.get("/api/ops/metrics", headers=H).json()
-    assert m["rescued"] == 1 and m["rescued_pct"] == 100.0 and m["time_to_resolve_min"]["median"] is not None
+    # a verified reschedule is a recovery action, NOT a rescued shipment: that needs delivery evidence from the TMS
+    assert m["recovery_actions"] == 1 and m["attempt_scheduled"] == 1 and m["agreed_to_new_attempt"] == 1
+    assert m["rescued"] == 0 and m["rescued_pct"] == 0.0 and m["estimated_rto_saved_inr"] == 0 and m["time_to_resolve_min"]["median"] is not None
     tl = client.get("/api/ops/shipments/DLVT0001/timeline?tms=true", headers=H).json()
     assert any(e["kind"] == "tms_write_verified" for e in tl["events"])
     assert any(e["event"] == "REATTEMPT_SCHEDULED" for e in tl["tms_timeline"])

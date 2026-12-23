@@ -27,7 +27,7 @@ class Settings:
     tms_default_key: str | None
     db_path: str
     eval_enabled: bool
-    anthropic_key: str | None  # the LLM API key (Anthropic, or any OpenAI-compatible provider)
+    llm_api_key: str | None  # the LLM API key (Anthropic, or any OpenAI-compatible provider)
     llm_provider: str  # anthropic | openai (OpenAI-compatible: Groq, OpenRouter, Gemini, ...)
     llm_base_url: str | None
     llm_model: str
@@ -44,10 +44,18 @@ class Settings:
     tms_rate_per_min: int
     tms_timeout_s: float
     tms_max_retries: int
+    app_env: str  # "production" (default, fail-closed) | "development"
+    webhook_secret: str | None
+    trust_proxy: bool  # read the client IP from X-Forwarded-For (set on Render)
+    public_rate_per_min: int  # per-IP limit on the public eval/chat endpoints
+    conv_rate_per_min: int  # per-conversation limit on public message endpoints
+    max_body_bytes: int
+    event_max_attempts: int
+    event_stale_s: int  # a 'processing' event older than this is considered crashed and is retried
 
     @property
     def llm_enabled(self) -> bool:
-        return bool(self.anthropic_key) and _bool("LLM_ENABLED", True)
+        return bool(self.llm_api_key) and _bool("LLM_ENABLED", True)
 
 
 def _ops_tokens() -> dict:
@@ -65,7 +73,7 @@ def get_settings() -> Settings:
         tms_default_key=os.getenv("TMS_API_KEY") or None,
         db_path=os.getenv("DB_PATH", str(ROOT / "data" / "ndr.db")),
         eval_enabled=_bool("EVAL_ENDPOINTS_ENABLED", False),
-        anthropic_key=os.getenv("LLM_API_KEY") or os.getenv("ANTHROPIC_API_KEY") or None,
+        llm_api_key=os.getenv("LLM_API_KEY") or os.getenv("ANTHROPIC_API_KEY") or None,
         llm_provider=(os.getenv("LLM_PROVIDER") or ("openai" if os.getenv("LLM_BASE_URL") else "anthropic")).lower(),
         llm_base_url=os.getenv("LLM_BASE_URL") or None,
         llm_model=os.getenv("LLM_MODEL", "claude-haiku-5-5" if not os.getenv("LLM_BASE_URL") else ""),
@@ -83,7 +91,57 @@ def get_settings() -> Settings:
         tms_rate_per_min=_int("TMS_RATE_PER_MIN", 28),  # the TMS limit is 30; keep a margin
         tms_timeout_s=float(os.getenv("TMS_TIMEOUT_SECONDS", "10")),
         tms_max_retries=_int("TMS_MAX_RETRIES", 5),
+        app_env=(os.getenv("APP_ENV") or "production").strip().lower(),
+        webhook_secret=os.getenv("WEBHOOK_SECRET") or None,
+        trust_proxy=_bool("TRUST_PROXY", False),
+        public_rate_per_min=_int("PUBLIC_RATE_PER_MIN", 1200),
+        conv_rate_per_min=_int("CONV_RATE_PER_MIN", 120),
+        max_body_bytes=_int("MAX_BODY_BYTES", 65536),
+        event_max_attempts=_int("EVENT_MAX_ATTEMPTS", 5),
+        event_stale_s=_int("EVENT_STALE_SECONDS", 300),
     )
+
+
+class ConfigError(RuntimeError):
+    """Raised at startup for unsafe or inconsistent configuration. Messages never contain secret values."""
+
+
+INSECURE_SECRETS = {"", "dev-insecure-secret-change-me", "test-secret", "changeme", "secret"}
+
+
+def validate_settings(s: Settings) -> list[str]:
+    """Fail closed. Returns non-fatal warnings; raises ConfigError for anything unsafe in production."""
+    errors: list[str] = []
+    warnings: list[str] = []
+    prod = s.app_env == "production"
+    if s.app_env not in ("production", "development"):
+        errors.append("APP_ENV must be 'production' or 'development'")
+    if s.llm_provider not in ("anthropic", "openai"):
+        errors.append("LLM_PROVIDER must be 'anthropic' or 'openai' (use 'openai' for Groq and other OpenAI-compatible APIs)")
+    if s.llm_api_key:
+        if not s.llm_model:
+            errors.append("LLM_MODEL is required when an LLM API key is set")
+        if s.llm_base_url and not (s.llm_base_url.startswith("https://") or (not prod and s.llm_base_url.startswith("http://"))):
+            errors.append("LLM_BASE_URL must be an https:// URL")
+    elif s.llm_base_url or os.getenv("LLM_PROVIDER"):
+        warnings.append("LLM provider settings are present but no LLM_API_KEY: the rule-based NLU will be used")
+    if prod:
+        if s.secret_key in INSECURE_SECRETS or len(s.secret_key) < 16:
+            errors.append("SECRET_KEY must be set to a random value of at least 16 characters in production "
+                          "(it encrypts stored TMS API keys)")
+        if not any(r == "admin" for r in s.ops_tokens.values()):
+            errors.append("OPS_ADMIN_TOKEN must be set in production (the ops console and API must not be open)")
+        if any(len(t) < 16 for t in s.ops_tokens):
+            errors.append("ops tokens must be at least 16 characters in production")
+        if s.webhook_secret is not None and len(s.webhook_secret) < 16:
+            errors.append("WEBHOOK_SECRET must be at least 16 characters")
+        if not s.webhook_secret:
+            warnings.append("WEBHOOK_SECRET is not set: the TMS webhook endpoint will reject every request (fail-closed)")
+    elif not s.secret_key or s.secret_key in INSECURE_SECRETS:
+        warnings.append("development mode: using an insecure SECRET_KEY")
+    if errors:
+        raise ConfigError("invalid configuration: " + "; ".join(errors))
+    return warnings
 
 
 DEFAULT_BRAND = {
@@ -92,6 +150,7 @@ DEFAULT_BRAND = {
     "languages": ["en", "hinglish", "hi", "ta"],
     "reminder_after_seconds": None,  # None = global default
     "agent_name": "Dellivery assistant",
+    "rto_requires_ops_review": False,  # True: a confirmed refusal goes to a human instead of writing RTO to the TMS
 }
 
 

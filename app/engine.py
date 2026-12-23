@@ -18,12 +18,13 @@ from .db import Store, TERMINAL, key_hash, encrypt, now
 from .llm import LLMNLU
 from .pii import known_fragments, mask_phone
 from .tms import TMSError, TMSUnavailable
-from .tools import ToolBox, ToolRejected, ToolUnavailable, clean
+from .tools import ToolBox, ToolRejected, ToolUnavailable, clean, norm_state
 
 log = logging.getLogger("agent")
 
 WORKFLOW_BY_REASON = {"CUSTOMER_NOT_REACHABLE": "reschedule", "FUTURE_DELIVERY_REQUESTED": "reschedule", "ADDRESS_ISSUE": "address",
                       "COD_NOT_READY": "prepaid", "CUSTOMER_REFUSED": "refusal"}
+HUMAN_REVIEW = "human_review"  # workflow for reason codes we have no safe automated flow for
 ACTIONABLE = {"RESCHEDULE_REQUEST", "ADDRESS_CORRECTION", "LANDMARK_PROVIDED", "PINCODE_PROVIDED", "SWITCH_TO_PREPAID", "REFUSAL", "NOT_ORDERED"}
 ACTIVE = {"CONTACTED", "AWAITING_RESPONSE", "COLLECTING_INFORMATION", "AWAITING_CONFIRMATION"}
 LANG_MAP = {"en": "en", "english": "en", "hi": "hi", "hindi": "hi", "ta": "ta", "tamil": "ta", "hinglish": "hinglish", "hi-latn": "hinglish"}
@@ -87,13 +88,17 @@ class Agent:
         return ", ".join(I.day_label(dt.date.fromisoformat(s["date"]), lang) for s in slots)
 
     # ================================================================== start
-    def start(self, awb: str, api_key: str, source: str = "eval") -> tuple[str, list[str]]:
-        kh = key_hash(api_key)
-        existing = self.store.active_for(awb, kh)
-        if existing:
-            msgs = [m["text"] for m in self.store.messages(existing["id"]) if m["role"] == "agent"][:1]
-            self.store.event(existing["id"], awb, "duplicate_start_ignored", source=source)
-            return existing["id"], msgs
+    def _start_lock(self, awb: str, kh: str) -> threading.Lock:
+        with self._locks_guard:
+            return self._locks.setdefault(f"start:{awb}:{kh}", threading.Lock())
+
+    @staticmethod
+    def _reason(raw) -> tuple[str | None, str | None]:
+        """(normalised code, workflow). Anything missing, malformed or unmapped has no workflow: it goes to a human."""
+        code = raw.strip().upper() if isinstance(raw, str) and raw.strip() else None
+        return code, (WORKFLOW_BY_REASON.get(code) if code else None)
+
+    def _fetch(self, awb: str, api_key: str) -> tuple[dict, dict]:
         tms = self.tools.client_for_key(api_key)
         try:
             ndr = tms.get_ndr(awb)
@@ -104,34 +109,67 @@ class Agent:
             raise
         if not ndr or not ship:
             raise NotFound(awb)
-        cust = ndr.get("customer") or {}
-        lang = LANG_MAP.get(str(cust.get("preferred_language") or "").lower())
-        addr = ndr.get("address") or {}
-        item = ((ndr.get("items") or [{}])[0].get("name")) or "your order"
-        wf = WORKFLOW_BY_REASON.get(ndr.get("reason_code"), "reschedule")
-        ctx = {"status": ship.get("status"), "payment_mode": ship.get("payment_mode"), "cod_amount": ndr.get("cod_amount"),
-               "attempt_no": ndr.get("attempt_no"), "address": addr, "pii": known_fragments(ndr)}
-        cid = self.store.create_conversation(
-            awb=awb, ndr_id=ndr.get("ndr_id"), brand=ndr.get("brand"), reason_code=ndr.get("reason_code"), remark=ndr.get("courier_remark"),
-            workflow=wf, language=lang, customer_first_name=(cust.get("name") or "").split(" ")[0] or "there",
-            phone_masked=mask_phone(cust.get("phone")), city=addr.get("city"), item=item, key_enc=encrypt(api_key), key_hash=kh,
-            shipment_ctx=ctx, source=source, state="INITIALIZED", entities={}, pending={})
-        conv = self.store.get(cid)
-        self.store.event(cid, awb, "conversation_started", reason=ndr.get("reason_code"), workflow=wf, source=source, tms_status=ship.get("status"))
+        return ndr, ship
+
+    def start(self, awb: str, api_key: str, source: str = "eval") -> tuple[str, list[str]]:
+        """Idempotent per (awb, TMS key). Safe to call again after a crash: a conversation that was created but never
+        reached the customer is completed; one that was already contacted is returned unchanged (no second message)."""
+        kh = key_hash(api_key)
+        with self._start_lock(awb, kh):
+            existing = self.store.active_for(awb, kh)
+            if existing:
+                said = [m["text"] for m in self.store.messages(existing["id"]) if m["role"] == "agent"]
+                if existing["state"] in ("INITIALIZED", "CONTACTED") and not said and not existing["human_owner"]:
+                    ndr, ship = self._fetch(awb, api_key)  # crashed between creation and the opening message
+                    self.store.event(existing["id"], awb, "start_resumed", source=source)
+                    return existing["id"], self._begin(existing, ndr, ship)
+                self.store.event(existing["id"], awb, "duplicate_start_ignored", source=source)
+                return existing["id"], said[:1]
+            ndr, ship = self._fetch(awb, api_key)
+            cust = ndr.get("customer") or {}
+            lang = LANG_MAP.get(str(cust.get("preferred_language") or "").lower())
+            addr = ndr.get("address") or {}
+            items = ndr.get("items") if isinstance(ndr.get("items"), list) else []
+            item = ((items[0] if items and isinstance(items[0], dict) else {}).get("name")) or "your order"
+            code, wf = self._reason(ndr.get("reason_code"))
+            ctx = {"status": ship.get("status"), "payment_mode": ship.get("payment_mode"), "cod_amount": ndr.get("cod_amount"),
+                   "attempt_no": ndr.get("attempt_no"), "address": addr, "pii": known_fragments(ndr)}
+            cid = self.store.create_conversation(
+                awb=awb, ndr_id=ndr.get("ndr_id"), brand=ndr.get("brand"), reason_code=code, remark=ndr.get("courier_remark"),
+                workflow=wf or HUMAN_REVIEW, language=lang, customer_first_name=(cust.get("name") or "").split(" ")[0] or "there",
+                phone_masked=mask_phone(cust.get("phone")), city=addr.get("city"), item=item, key_enc=encrypt(api_key), key_hash=kh,
+                shipment_ctx=ctx, source=source, state="INITIALIZED", entities={}, pending={})
+            conv = self.store.get(cid)
+            self.store.event(cid, awb, "conversation_started", reason=code, workflow=wf or HUMAN_REVIEW, source=source,
+                             tms_status=ship.get("status"))
+            return cid, self._begin(conv, ndr, ship)
+
+    def _begin(self, conv: dict, ndr: dict, ship: dict) -> list[str]:
+        cid, awb = conv["id"], conv["awb"]
         out: list[str] = []
         if ship.get("opted_out"):
             self._u(conv, opted_out=1, state="OPTED_OUT", outcome="opted_out_in_tms")
             self.store.event(cid, awb, "not_contacted", reason="customer opted out (TMS)")
-            return cid, out
+            return out
         if ship.get("status") not in ("NDR",):
             self._u(conv, state="CLOSED", outcome="not_actionable")
             self.store.event(cid, awb, "not_contacted", reason=f"shipment status {ship.get('status')}")
-            return cid, out
-        self._u(conv, contacted_at=now())
+            return out
+        if conv.get("workflow") == HUMAN_REVIEW:
+            # No safe workflow for this reason: do not contact the customer, hand the shipment to operations.
+            raw = ndr.get("reason_code")
+            shown = clean(raw, 64) if isinstance(raw, str) and raw.strip() else ("missing" if raw in (None, "") else f"malformed:{type(raw).__name__}")
+            self.store.event(cid, awb, "unsupported_reason", reason=shown)
+            self._u(conv, outcome="needs_review_unsupported_reason", review_flag=f"unsupported_reason:{shown}")
+            self.tools.call("escalate_to_human", cid, reason=f"unsupported_reason:{shown}", blocking=True,
+                            context={"note": "NDR reason code has no automated workflow; customer was NOT contacted", "reason_code": shown})
+            return out
+        if not conv.get("contacted_at"):
+            self._u(conv, contacted_at=now())
         self._state(conv, "CONTACTED")
         self._say(conv, [self._opener(conv, ndr)], out)
         self._state(conv, "AWAITING_RESPONSE")
-        return cid, out
+        return out
 
     def _opener(self, conv: dict, ndr: dict) -> str:
         r, remark = conv["reason_code"], (conv.get("remark") or "").lower()
@@ -381,7 +419,14 @@ class Agent:
     def _execute(self, conv: dict, out: list[str]) -> None:
         cid = conv["id"]
         pend = conv["pending"]
-        a, prm, lang = pend["action"], pend.get("params", {}), self._lang(conv)
+        a, prm = pend["action"], pend.get("params", {})
+        self.store.event(cid, conv["awb"], "customer_confirmed", action=a)
+        if a == "rto" and brand_config(conv.get("brand") or "").get("rto_requires_ops_review"):
+            # business rule: this brand wants a human to approve every return before the TMS is touched
+            self.tools.call("record_refusal", cid, reason=prm["reason"])
+            self.store.event(cid, conv["awb"], "rto_pending_ops_review", reason=prm["reason"])
+            self._u(conv, pending={}, outcome="refusal_pending_ops_review")
+            return self._escalate(conv, "rto_requires_ops_review", out, key="escalate_ack", context={"customer_confirmed": "rto"})
         self._state(conv, "EXECUTING_ACTION")
         try:
             if a == "reattempt":
@@ -398,6 +443,10 @@ class Agent:
         except ToolRejected as e:
             return self._on_rejected(conv, a, e, out)
         # the tool layer has already verified the TMS state; record it, then tell the customer
+        self._complete(conv, a, prm, res, out)
+
+    def _complete(self, conv: dict, a: str, prm: dict, res: dict, out: list[str]) -> None:
+        cid, lang = conv["id"], self._lang(conv)
         self._state(conv, "VERIFYING_ACTION")
         self.store.event(cid, conv["awb"], "tms_write_verified", action=a)
         terminal = "REFUSED" if a == "rto" else "RESOLVED"
@@ -644,17 +693,42 @@ class Agent:
             return r
 
     def ops_resume(self, cid: str, user: str) -> dict:
+        """Hand the conversation back to automation. If a customer-confirmed action was in flight (crash, ambiguous TMS write,
+        takeover mid-action) we first READ the TMS to learn whether it actually happened; we never blindly re-execute."""
         with self._lock(cid):
             conv = self.store.get(cid)
             if not conv:
                 raise NotFound(cid)
             if conv["opted_out"]:
                 raise ToolRejected("OPTED_OUT", "customer opted out; automation cannot resume")
+            if conv.get("workflow") == HUMAN_REVIEW:
+                raise ToolRejected("HUMAN_REVIEW_ONLY", "no automated workflow exists for this NDR reason; handle it manually or close it")
+            pend = conv["pending"] or {}
             prior = conv.get("prior_state")
-            new = prior if prior and prior not in ("ESCALATED", "OPTED_OUT") else "AWAITING_RESPONSE"
+            executing = ("EXECUTING_ACTION", "VERIFYING_ACTION")
+            unsettled = any(r["status"] in ("pending", "unknown") for r in self.store.tool_runs(cid))
+            in_flight = bool(pend.get("action")) and (prior in executing or conv["state"] in executing or unsettled)
+            observed = None
+            if in_flight:
+                try:  # read first: if the TMS cannot be read we change nothing and the resume is refused
+                    observed = norm_state(self.tools.call("get_shipment", cid))
+                except (ToolUnavailable, ToolRejected, TMSUnavailable, TMSError):
+                    raise ToolRejected("CANNOT_VERIFY", "TMS unreachable: cannot tell whether the previous action was applied; try again shortly")
+            new = prior if prior and prior not in ("ESCALATED", "OPTED_OUT", "EXECUTING_ACTION", "VERIFYING_ACTION", "INITIALIZED") else "AWAITING_RESPONSE"
             self._u(conv, human_owner=None, state=new)
             self.store.close_escalations(cid, user)
-            self.store.event(cid, conv["awb"], "automation_resumed", by=user, state=new)
+            self.store.event(cid, conv["awb"], "automation_resumed", by=user, state=new, reconciled=in_flight)
+            if in_flight:
+                out: list[str] = []
+                if ToolBox.reached(pend["action"], pend.get("params", {}), observed):
+                    self.store.event(cid, conv["awb"], "resume_reconciled", action=pend["action"], result="already_applied_in_tms")
+                    self._complete(conv, pend["action"], pend.get("params", {}), observed, out)
+                else:
+                    # Not applied (or changed by a human meanwhile): drop the stale confirmation and ask again.
+                    self.store.event(cid, conv["awb"], "resume_reconciled", action=pend["action"], result="not_applied_reconfirm")
+                    self._u(conv, pending={}, misunderstood=0)
+                    self._state(conv, "COLLECTING_INFORMATION")
+                    self._say(conv, [self._reask(conv)], out)
             return self.store.get(cid)
 
     def ops_close(self, cid: str, user: str, note: str = "") -> dict:
@@ -681,7 +755,7 @@ class Agent:
 
     # ================================================================== scheduler: reminders and hand-off
     def tick(self, force: bool = False, only: str | None = None) -> dict:
-        res = {"reminders": 0, "handoffs": 0, "opt_out_synced": 0}
+        res = {"reminders": 0, "handoffs": 0, "opt_out_synced": 0, "delivery_checked": 0}
         reminded_now: set[str] = set()
         nowd = dt.datetime.now(dt.timezone.utc)
         cutoff = nowd.isoformat(timespec="seconds")
@@ -694,6 +768,9 @@ class Agent:
                 if conv["state"] not in ACTIVE or conv["reminder_sent"] or conv["opted_out"] or conv["human_owner"]:
                     continue
                 if conv.get("last_customer_at") and conv.get("last_agent_at") and conv["last_customer_at"] > conv["last_agent_at"]:
+                    continue
+                if self.store.one("SELECT 1 AS x FROM conversations WHERE awb=? AND id!=? AND reminder_sent=1", (conv["awb"], conv["id"])):
+                    self._u(conv, reminder_sent=1, reminder_due_at=None)  # one reminder per shipment, across conversations
                     continue
                 out: list[str] = []
                 text = self._tx(conv, "reminder", name=conv["customer_first_name"], brand=conv["brand"], item=conv["item"], reask=self._reask(conv))
@@ -721,4 +798,30 @@ class Agent:
             conv = self.store.get(r["id"])
             if self.sync_opt_out(conv):
                 res["opt_out_synced"] += 1
+        res["delivery_checked"] = self.check_deliveries(force=force, only=only)
         return res
+
+    def check_deliveries(self, force: bool = False, only: str | None = None, limit: int = 10, every_s: int = 900) -> int:
+        """'Rescued' means the TMS says the shipment was delivered, not merely that the customer agreed to a new attempt.
+        Re-read recovered shipments (rate-limited) and record the evidence when the TMS reports DELIVERED."""
+        cutoff = (dt.datetime.now(dt.timezone.utc) - timedelta(seconds=every_s)).isoformat(timespec="milliseconds")
+        rows = self.store.q("SELECT id FROM conversations WHERE delivered_at IS NULL AND state='RESOLVED' AND opted_out=0 AND outcome IN "
+                            "('reattempt_scheduled','address_updated+reattempt_scheduled','address_updated','switched_to_prepaid')"
+                            + (" AND id=?" if only else "") + ("" if force else " AND (delivery_checked_at IS NULL OR delivery_checked_at<=?)")
+                            + " ORDER BY COALESCE(delivery_checked_at,'') LIMIT ?",
+                            ((only,) if only else ()) + (() if force else (cutoff,)) + (limit,))
+        n = 0
+        for r in rows:
+            conv = self.store.get(r["id"])
+            try:
+                st = (self.tools.call("get_shipment", conv["id"]).get("status") or "").upper()
+            except (ToolUnavailable, ToolRejected, TMSUnavailable, TMSError):
+                continue
+            n += 1
+            self._u(conv, delivery_checked_at=now())
+            if st == "DELIVERED":
+                self._u(conv, delivered_at=now())
+                self.store.event(conv["id"], conv["awb"], "delivery_confirmed_by_tms")
+            elif st == "RTO_CONFIRMED":
+                self.store.event(conv["id"], conv["awb"], "rto_after_recovery", note="shipment returned despite the recovery action")
+        return n

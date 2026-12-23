@@ -7,8 +7,8 @@
 |---|---|---|
 | **Customer** (COD buyer; Hinglish/Hindi/Tamil/English; some abusive, some wrongly delivered-to) | A delivery that works, with no phone-tag, no spam | Chat in their language within minutes; one question at a time; STOP honoured instantly |
 | **NDR desk agent** (Fatima's team, 40 people today) | See every case, jump in where the bot is stuck | Live console: filters, full transcript, timeline, takeover / resume / close |
-| **Ops head** (Ritu) | Fewer RTOs, an explainable ₹ cost per rescue | Metrics: contacted, resolved, rescued %, time to resolve, AI cost per rescue |
-| **TMS team** (Karan) | No double-booked couriers, no hammering a fragile API | Rate-limited, idempotent, reconciled writes; polling plus webhook de-duplication |
+| **Ops head** (Ritu) | Fewer RTOs, an explainable ₹ cost per rescue | Metrics: contacted, agreed, recovery action verified, rescued (delivered) %, time to resolve, AI cost per rescue |
+| **TMS team** (Karan) | No double-booked couriers, no hammering a fragile API | Rate-limited, idempotent, reconciled writes; authenticated webhook and polling share one durable, retried, de-duplicated event queue |
 | **Brand** | No unauthorised promises | Per-brand tone / allowed actions / languages; no refunds, discounts or free delivery, ever |
 
 ## 2. Today's process
@@ -21,7 +21,7 @@ NDR arrives → desk agent opens a spreadsheet → calls the customer (reach rat
 | Re-attempt success | n/a | **> 70%** | delivered on the scheduled re-attempt ÷ re-attempts scheduled by the agent (needs TMS delivery status) |
 | Median time to resolve | days (35% reach) | **< 2 h** | `resolved_at − contacted_at` (console) |
 | Time to first contact | hours | **< 30 min** | failed-attempt timestamp → opener sent |
-| Rescued % | – | track | rescued ÷ contacted (re-attempt, address fix or prepaid switch confirmed in TMS) |
+| Rescued % | – | track | delivered ÷ contacted, only with TMS delivery evidence; "recovery action verified" (re-attempt booked, address fixed, prepaid) is reported separately and is not a rescue |
 | AI cost per rescue | – | **< ₹10** | LLM spend ÷ rescues (rules-first design keeps this near ₹0; LLM only for unclear messages) |
 | Guardrails | – | 0 | double reschedules, messages after STOP, promise language, PII in logs |
 
@@ -30,7 +30,7 @@ NDR arrives → desk agent opens a spreadsheet → calls the customer (reach rat
 
 **Out (non-scope):** real WhatsApp Business API onboarding (templates / 24-hour window; the web chat has the same interface), outbound voice, payment collection (the TMS owns the link), refunds / discounts / negotiation, courier-side routing, multi-courier logic, customer identity verification beyond the AWB, analytics warehouse.
 
-**Trade-offs made:** (a) deterministic workflow engine with an LLM only for unclear messages, instead of a free-running agent: auditable, ~₹0 per chat, cannot be talked into a refund; (b) always ask for explicit confirmation before a write, costing one extra turn but eliminating wrong reschedules; (c) SQLite for the pilot: single node, zero ops, to be swapped for Postgres before multi-instance scale; (d) "never ordered" is RTO after confirmation (per the kick-off call) and is also flagged for desk review, since fraud and "brother ordered it" are indistinguishable by chat.
+**Trade-offs made:** (a) deterministic workflow engine with an LLM only for unclear messages, instead of a free-running agent: auditable, ~₹0 per chat, cannot be talked into a refund; (b) always ask for explicit confirmation before a write, costing one extra turn but eliminating wrong reschedules; (c) SQLite on one persistent disk for the pilot: single node, zero ops, to be swapped for Postgres before multi-instance scale; (d) "never ordered" is RTO after confirmation (per the kick-off call) and is also flagged for desk review, since fraud and "brother ordered it" are indistinguishable by chat.
 
 ## 5. Risks and mitigations
 | Risk | Mitigation |
@@ -46,4 +46,4 @@ NDR arrives → desk agent opens a spreadsheet → calls the customer (reach rat
 | Channel reality (WhatsApp templates, opt-in) | Out of scope for the pilot, flagged as the first integration task |
 
 ## 6. What I would measure in week 1 of a real rollout
-Time to first contact; reply rate by language and reason; confirmation-turn drop-off (where customers abandon); share of chats that escalate and why; **TMS write verification failures and any duplicate writes (must be 0)**; opt-out rate (a spike means the opener is wrong); scheduled re-attempt → delivered, by slot; wrong-slot or wrong-address complaints from couriers; LLM fallback rate and cost per rescue.
+Time to first contact; reply rate by language and reason; confirmation-turn drop-off (where customers abandon); share of chats that escalate and why; **TMS write verification failures and any duplicate writes (must be 0)**; opt-out rate (a spike means the opener is wrong); scheduled re-attempt → delivered, by slot; wrong-slot or wrong-address complaints from couriers; LLM fallback rate and cost per rescue; NDRs with an unsupported or missing reason code (routed to humans, never guessed); events that went dead.

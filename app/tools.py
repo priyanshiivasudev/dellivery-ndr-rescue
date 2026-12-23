@@ -129,6 +129,22 @@ def sha(*parts) -> str:
     return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
+def redact_payload(payload: dict) -> dict:
+    """What we persist about a write request: enough for ops to see what was asked, without the customer's address."""
+    out = dict(payload)
+    for k in ("line1", "landmark"):
+        if out.get(k):
+            out[k] = f"[redacted:{len(str(out[k]))} chars]"
+    if out.get("pincode"):
+        out["pincode"] = str(out["pincode"])[:3] + "XXX"
+    return out
+
+
+def _keep(state):
+    """Persist TMS states without the address block (customer PII); callers only need status/next_attempt/payment fields."""
+    return {k: v for k, v in state.items() if k != "address"} if isinstance(state, dict) else state
+
+
 def norm_state(s: dict) -> dict:
     return {k: s.get(k) for k in ("status", "next_attempt", "address", "payment_mode", "payment_link", "opted_out")}
 
@@ -145,6 +161,21 @@ class ToolBox:
         self._factory = tms_factory or (lambda key: TMSClient(key, settings.tms_base_url))
         self._clients: dict[str, TMSClient] = {}
         self.clock = clock or (lambda: dt.datetime.now(IST))
+
+    @staticmethod
+    def reached(action: str, p: dict, s: dict) -> bool:
+        """Does this (normalised) TMS state show that the confirmed action has been applied? Read-only; used on resume."""
+        if action == "reattempt":
+            na = s.get("next_attempt") or {}
+            return s.get("status") == "REATTEMPT_SCHEDULED" and na.get("date") == p.get("date") and na.get("slot") == p.get("slot")
+        if action == "address":
+            a = s.get("address") or {}
+            return a.get("line1") == p.get("line1") and a.get("pincode") == p.get("pincode") and (not p.get("landmark") or a.get("landmark") == p.get("landmark"))
+        if action == "prepaid":
+            return str(s.get("payment_mode", "")).upper().startswith("PREPAID")
+        if action == "rto":
+            return s.get("status") == "RTO_CONFIRMED"
+        return False
 
     # ------------------------------------------------------------------ plumbing
     def today(self) -> dt.date:
@@ -248,17 +279,17 @@ class ToolBox:
         n_failed = len([r for r in self.store.tool_runs(cid) if r["action_key"].startswith(base) and r["status"] == "failed"])
         action_key = f"{base}#{n_failed}"
         idem = f"{cid[:10]}-{sha(awb, action_key)}"
-        run = self.store.create_tool_run(cid, awb, tool, action_key, idem, payload)
+        run = self.store.create_tool_run(cid, awb, tool, action_key, idem, redact_payload(payload))
         if run["status"] in ("success", "noop"):
             self.store.event(cid, awb, "tool_result", tool=tool, status="already_done")
             return run["response"] or {}
-        self.store.event(cid, awb, "tool_called", tool=tool, request=payload, idempotency_key=run["idem_key"])
+        self.store.event(cid, awb, "tool_called", tool=tool, request=redact_payload(payload), idempotency_key=run["idem_key"])
         try:
             pre = tms.get_shipment(awb)
             if guard:
                 guard(pre)
             if reached(pre):  # already in the desired state: do NOT write again
-                self.store.finish_tool_run(run["id"], "noop", norm_state(pre))
+                self.store.finish_tool_run(run["id"], "noop", _keep(norm_state(pre)))
                 self.store.event(cid, awb, "tool_result", tool=tool, status="noop_already_in_desired_state")
                 return norm_state(pre)
             try:
@@ -268,7 +299,7 @@ class ToolBox:
                 # 'unknown' (a later retry reuses the same idempotency key).
                 post = tms.get_shipment(awb)
                 if reached(post):
-                    self.store.finish_tool_run(run["id"], "success", norm_state(post), "reconciled_after_ambiguous_write")
+                    self.store.finish_tool_run(run["id"], "success", _keep(norm_state(post)), "reconciled_after_ambiguous_write")
                     self.store.event(cid, awb, "tool_result", tool=tool, status="success_reconciled")
                     return norm_state(post)
                 self.store.finish_tool_run(run["id"], "unknown", None, "ambiguous write, not applied per readback")
@@ -278,10 +309,10 @@ class ToolBox:
             if not reached(state):  # response doesn't prove it: verify with a read
                 state = norm_state(tms.get_shipment(awb))
             if not reached(state):
-                self.store.finish_tool_run(run["id"], "failed", state, "verification_failed")
+                self.store.finish_tool_run(run["id"], "failed", _keep(state), "verification_failed")
                 self.store.event(cid, awb, "tool_result", tool=tool, status="verification_failed")
                 raise ToolUnavailable("VERIFY_FAILED", "TMS state does not reflect the requested change")
-            self.store.finish_tool_run(run["id"], "success", state)
+            self.store.finish_tool_run(run["id"], "success", _keep(state))
             self.store.event(cid, awb, "tool_result", tool=tool, status="success_verified")
             return state
         except TMSError as e:

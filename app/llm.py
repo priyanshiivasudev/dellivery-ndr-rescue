@@ -44,6 +44,7 @@ class LLMNLU:
     def __init__(self, store: Store, settings: Settings, transport: httpx.BaseTransport | None = None):
         self.store, self.s = store, settings
         self.http = httpx.Client(timeout=15, transport=transport)
+        self.stats = {"calls": 0, "errors": 0, "latency_ms": []}  # used by the live evaluation; contains no message text
 
     def _request(self, user: str) -> tuple[dict, dict]:
         if self.s.llm_provider == "openai":  # OpenAI-compatible chat completions (most free tiers)
@@ -51,9 +52,9 @@ class LLMNLU:
                     "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]}
             if "gpt-oss" in self.s.llm_model:  # reasoning models otherwise spend the whole budget thinking and return no content
                 body["reasoning_effort"] = "low"
-            return body, {"authorization": f"Bearer {self.s.anthropic_key}", "content-type": "application/json"}
+            return body, {"authorization": f"Bearer {self.s.llm_api_key}", "content-type": "application/json"}
         body = {"model": self.s.llm_model, "max_tokens": 200, "system": SYSTEM, "messages": [{"role": "user", "content": user}]}
-        return body, {"x-api-key": self.s.anthropic_key, "anthropic-version": "2023-06-01", "content-type": "application/json"}
+        return body, {"x-api-key": self.s.llm_api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"}
 
     def _extract(self, data: dict) -> tuple[str, int, int]:
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
@@ -78,6 +79,8 @@ class LLMNLU:
         masked = mask_text(text, ndr_fragments)
         body, headers = self._request(f"State: {state_hint}\nMessage: {masked}")
         data = None
+        t0 = time.monotonic()
+        self.stats["calls"] += 1
         for attempt in range(2):  # one retry for 429 / 5xx / timeouts, then give up: the rule layer already has an answer
             try:
                 r = self.http.post(self.url, json=body, headers=headers)
@@ -89,6 +92,7 @@ class LLMNLU:
                             time.sleep(1.0)
                         continue
                     log.warning("llm unavailable: HTTP %s", r.status_code)
+                    self.stats["errors"] += 1
                     return None
                 r.raise_for_status()
                 data = r.json()
@@ -97,8 +101,11 @@ class LLMNLU:
                 log.warning("llm call failed: %s", type(e).__name__)
                 if attempt == 0 and isinstance(e, httpx.TimeoutException):
                     continue
+                self.stats["errors"] += 1
                 return None
+        self.stats["latency_ms"].append(round((time.monotonic() - t0) * 1000))
         if not isinstance(data, dict):
+            self.stats["errors"] += 1
             return None
         txt, tin, tout = self._extract(data)
         cost = (tin * self.s.llm_price_in_usd_per_mtok + tout * self.s.llm_price_out_usd_per_mtok) / 1e6 * self.s.usd_inr

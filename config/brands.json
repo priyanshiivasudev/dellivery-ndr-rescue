@@ -1,13 +1,33 @@
 {
   "default": {
     "tone": "friendly",
-    "allowed_actions": ["reattempt", "address", "prepaid", "rto"],
-    "languages": ["en", "hinglish", "hi", "ta"]
+    "allowed_actions": [
+      "reattempt",
+      "address",
+      "prepaid",
+      "rto"
+    ],
+    "languages": [
+      "en",
+      "hinglish",
+      "hi",
+      "ta"
+    ],
+    "rto_requires_ops_review": false
   },
   "brands": {
-    "Lenskart Lite": {"tone": "formal"},
-    "Bombay Shaving Co": {"tone": "formal"},
-    "Snitch": {"tone": "friendly"},
-    "boAt": {"tone": "friendly", "reminder_after_seconds": 900}
+    "Lenskart Lite": {
+      "tone": "formal"
+    },
+    "Bombay Shaving Co": {
+      "tone": "formal"
+    },
+    "Snitch": {
+      "tone": "friendly"
+    },
+    "boAt": {
+      "tone": "friendly",
+      "reminder_after_seconds": 900
+    }
   }
 }

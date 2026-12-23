@@ -35,7 +35,7 @@ def test_llm_payload_is_masked(world):
         return httpx.Response(200, json={"content": [{"type": "text", "text": '{"intents":[{"intent":"CLARIFICATION","confidence":0.8}]}'}],
                                          "usage": {"input_tokens": 120, "output_tokens": 30}})
     import dataclasses
-    s = dataclasses.replace(world.settings, anthropic_key="sk-test")
+    s = dataclasses.replace(world.settings, llm_api_key="sk-test")
     llm = LLMNLU(world.store, s, transport=httpx.MockTransport(h))
     cid, _ = world.start(1)
     conv = world.store.get(cid)

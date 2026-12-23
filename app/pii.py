@@ -13,7 +13,8 @@ EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
 PIN = re.compile(r"(?<!\d)\d{5,6}(?!\d)")
 LONGNUM = re.compile(r"(?<!\d)\d{7,}(?!\d)")
 AWB = re.compile(r"\bDLV[A-Z0-9]{6,}\b")
-KEYLIKE = re.compile(r"\b(?:tms|sk|key)[-_][A-Za-z0-9_-]{12,}\b")
+KEYLIKE = re.compile(r"\b(?:tms|sk|key|gsk)[-_][A-Za-z0-9_-]{12,}\b")
+CONVID = re.compile(r"\b[0-9a-f]{32}\b")  # conversation ids are bearer credentials for the chat endpoints
 BEARER = re.compile(r"(?i)bearer\s+[A-Za-z0-9._-]{8,}")
 
 
@@ -26,6 +27,7 @@ def mask_text(text: str, known: list[str] | None = None) -> str:
         out = re.sub(re.escape(frag.strip()), "[REDACTED]", out, flags=re.IGNORECASE)
     out = BEARER.sub("Bearer [KEY]", out)
     out = KEYLIKE.sub("[KEY]", out)
+    out = CONVID.sub("[CONV]", out)
     out = EMAIL.sub("[EMAIL]", out)
     out = PHONE.sub("[PHONE]", out)
     out = AWB.sub("[AWB]", out)

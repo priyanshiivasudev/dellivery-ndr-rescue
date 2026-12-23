@@ -9,6 +9,7 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 os.environ.setdefault("SECRET_KEY", "test-secret")
+os.environ.setdefault("APP_ENV", "development")
 
 from app.config import get_settings  # noqa: E402
 from app.db import Store  # noqa: E402
@@ -43,3 +44,26 @@ def world():
     w.start = lambda n, key="key-1": w.agent.start(f"DLVT{n:04d}", key)
     w.say = lambda cid, *texts: [w.agent.handle(cid, t) for t in texts]
     return w
+
+
+def build_client(tmp_path, fake=None, transport_wrap=None, **overrides):
+    """A TestClient over the real app, wired to the fake TMS. Settings overrides are applied with dataclasses.replace."""
+    import dataclasses
+    import httpx
+    from fastapi.testclient import TestClient
+    from app.api import create_app
+    fake = fake or FakeTMS([ndr(1), ndr(2, "ADDRESS_ISSUE", "Address incomplete, house number missing")])
+    base = dict(eval_enabled=True, db_path=str(tmp_path / "t.db"), ops_tokens={"adm": "admin", "agt": "agent", "vwr": "viewer"},
+                app_env="development", webhook_secret=None, tms_default_key="k")
+    if overrides.get("app_env") == "production" and "ops_tokens" not in overrides:
+        base["ops_tokens"] = {"admin-token-0123456789": "admin", "viewer-token-0123456789": "viewer"}
+    s = dataclasses.replace(get_settings(), **{**base, **overrides})
+
+    def factory(k):
+        t = fake.transport()
+        return TMSClient(k, "http://f", transport=transport_wrap(t) if transport_wrap else t, sleep=lambda x: None,
+                         limiter=RateLimiter(max_calls=10**9), max_retries=2)
+
+    c = TestClient(create_app(s, factory, background=False))
+    c.fake, c.settings = fake, s
+    return c

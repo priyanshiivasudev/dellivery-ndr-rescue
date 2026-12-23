@@ -14,7 +14,7 @@ import sqlite3
 import threading
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS conversations(
   human_owner TEXT, prior_state TEXT, outcome TEXT, misunderstood INTEGER DEFAULT 0,
   reminder_sent INTEGER DEFAULT 0, reminder_due_at TEXT, handoff_due_at TEXT, opted_out INTEGER DEFAULT 0,
   source TEXT, created_at TEXT, contacted_at TEXT, last_customer_at TEXT, last_agent_at TEXT, resolved_at TEXT, updated_at TEXT,
-  review_flag TEXT);
+  review_flag TEXT, delivered_at TEXT, delivery_checked_at TEXT);
 CREATE INDEX IF NOT EXISTS ix_conv_awb ON conversations(awb);
 CREATE INDEX IF NOT EXISTS ix_conv_state ON conversations(state);
 CREATE TABLE IF NOT EXISTS messages(
@@ -49,7 +49,13 @@ CREATE TABLE IF NOT EXISTS tool_runs(
 CREATE TABLE IF NOT EXISTS escalations(
   id INTEGER PRIMARY KEY AUTOINCREMENT, conv_id TEXT NOT NULL, awb TEXT, reason TEXT, blocking INTEGER DEFAULT 1,
   status TEXT DEFAULT 'open', owner TEXT, context TEXT DEFAULT '{}', created_at TEXT, resolved_at TEXT);
-CREATE TABLE IF NOT EXISTS webhook_events(event_id TEXT PRIMARY KEY, received_at TEXT);
+CREATE TABLE IF NOT EXISTS webhook_events(event_id TEXT PRIMARY KEY, received_at TEXT);  -- legacy, unused
+-- Durable NDR event lifecycle: received -> processing -> processed | failed (retry with backoff) | dead (needs ops).
+CREATE TABLE IF NOT EXISTS ingest_events(
+  event_id TEXT PRIMARY KEY, source TEXT NOT NULL, awb TEXT NOT NULL, key_enc TEXT, status TEXT NOT NULL,
+  attempts INTEGER DEFAULT 0, last_error TEXT, conv_id TEXT, locked_at TEXT, next_attempt_at TEXT,
+  received_at TEXT, updated_at TEXT);
+CREATE INDEX IF NOT EXISTS ix_events_status ON ingest_events(status, next_attempt_at);
 CREATE TABLE IF NOT EXISTS llm_usage(
   id INTEGER PRIMARY KEY AUTOINCREMENT, conv_id TEXT, in_tokens INTEGER, out_tokens INTEGER, cost_inr REAL, at TEXT);
 """
@@ -104,6 +110,15 @@ class Store:
         self._init_lock = threading.Lock()
         with self.conn() as c:
             c.executescript(SCHEMA)
+            self._migrate(c)
+
+    @staticmethod
+    def _migrate(c) -> None:
+        """Additive, non-destructive upgrades for databases created by an older version."""
+        have = {r["name"] for r in c.execute("PRAGMA table_info(conversations)")}
+        for col in ("delivered_at", "delivery_checked_at"):
+            if col not in have:
+                c.execute(f"ALTER TABLE conversations ADD COLUMN {col} TEXT")
 
     @contextmanager
     def conn(self):
@@ -218,11 +233,83 @@ class Store:
         self.x("UPDATE escalations SET status='resolved', resolved_at=?, owner=COALESCE(?,owner) WHERE conv_id=? AND status!='resolved'",
                (now(), owner, cid))
 
-    def seen_webhook(self, event_id: str) -> bool:
-        """Returns True if this event id was already processed (duplicate webhook)."""
+    # ----------------------------------------------------------- ingest event lifecycle
+    @staticmethod
+    def _iso(offset_s: float = 0.0) -> str:
+        return (datetime.now(timezone.utc) + timedelta(seconds=offset_s)).isoformat(timespec="milliseconds")
+
+    def event_receive(self, event_id: str, source: str, awb: str, key_enc: str | None = None) -> dict:
+        """Durably record an event. Idempotent: a duplicate delivery returns the existing row untouched."""
+        t = now()
+        self.x("INSERT OR IGNORE INTO ingest_events(event_id,source,awb,key_enc,status,attempts,received_at,updated_at) "
+               "VALUES(?,?,?,?,'received',0,?,?)", (event_id, source, awb, key_enc, t, t))
+        return self.event_get(event_id)
+
+    def event_get(self, event_id: str) -> dict | None:
+        return self.one("SELECT * FROM ingest_events WHERE event_id=?", (event_id,))
+
+    def event_claim(self, event_id: str, max_attempts: int, stale_s: int) -> bool:
+        """Atomically move an event to 'processing'. Exactly one concurrent caller wins. A 'processing' event whose
+        lock is older than stale_s belongs to a crashed worker and may be claimed again."""
+        t = now()
         with self.conn() as c:
-            cur = c.execute("INSERT OR IGNORE INTO webhook_events(event_id,received_at) VALUES(?,?)", (event_id, now()))
-            return cur.rowcount == 0
+            cur = c.execute(
+                "UPDATE ingest_events SET status='processing', attempts=attempts+1, locked_at=?, updated_at=? "
+                "WHERE event_id=? AND attempts<? AND ((status IN ('received','failed') AND (next_attempt_at IS NULL OR next_attempt_at<=?)) "
+                "OR (status='processing' AND locked_at<=?))", (t, t, event_id, max_attempts, t, self._iso(-stale_s)))
+            return cur.rowcount == 1
+
+    def event_done(self, event_id: str, conv_id: str | None) -> None:
+        self.x("UPDATE ingest_events SET status='processed', conv_id=?, last_error=NULL, locked_at=NULL, next_attempt_at=NULL, updated_at=? "
+               "WHERE event_id=?", (conv_id, now(), event_id))
+
+    def event_fail(self, event_id: str, error: str, max_attempts: int, base_backoff_s: float = 30.0) -> str:
+        ev = self.event_get(event_id)
+        attempts = ev["attempts"] if ev else max_attempts
+        if attempts >= max_attempts:
+            self.event_dead(event_id, error)
+            return "dead"
+        wait = min(base_backoff_s * 2 ** max(attempts - 1, 0), 900.0)
+        self.x("UPDATE ingest_events SET status='failed', last_error=?, locked_at=NULL, next_attempt_at=?, updated_at=? WHERE event_id=?",
+               (error[:200], self._iso(wait), now(), event_id))
+        return "failed"
+
+    def event_defer(self, event_id: str, error: str, wait_s: float = 300.0) -> None:
+        """Park an event without consuming an attempt (e.g. no TMS credentials configured yet). It is never lost."""
+        self.x("UPDATE ingest_events SET status='failed', last_error=?, locked_at=NULL, next_attempt_at=?, updated_at=? "
+               "WHERE event_id=? AND status!='processed'", (error[:200], self._iso(wait_s), now(), event_id))
+
+    def event_dead(self, event_id: str, error: str) -> None:
+        self.x("UPDATE ingest_events SET status='dead', last_error=?, locked_at=NULL, next_attempt_at=NULL, updated_at=? WHERE event_id=?",
+               (error[:200], now(), event_id))
+
+    def events_due(self, limit: int, max_attempts: int, stale_s: int) -> list[str]:
+        """Events a worker should (re)try now. Also retires crashed 'processing' events that ran out of attempts."""
+        t = now()
+        self.x("UPDATE ingest_events SET status='dead', last_error='crashed_during_processing', locked_at=NULL, updated_at=? "
+               "WHERE status='processing' AND locked_at<=? AND attempts>=?", (t, self._iso(-stale_s), max_attempts))
+        rows = self.q("SELECT event_id FROM ingest_events WHERE attempts<? AND ((status IN ('received','failed') AND "
+                      "(next_attempt_at IS NULL OR next_attempt_at<=?)) OR (status='processing' AND locked_at<=?)) "
+                      "ORDER BY received_at LIMIT ?", (max_attempts, t, self._iso(-stale_s), limit))
+        return [r["event_id"] for r in rows]
+
+    def event_reset(self, event_id: str) -> bool:
+        with self.conn() as c:
+            cur = c.execute("UPDATE ingest_events SET status='received', attempts=0, last_error=NULL, next_attempt_at=NULL, locked_at=NULL, "
+                            "updated_at=? WHERE event_id=? AND status IN ('dead','failed')", (now(), event_id))
+            return cur.rowcount == 1
+
+    def events(self, status: str | None = None, limit: int = 100) -> list[dict]:
+        sql, args = "SELECT event_id,source,awb,status,attempts,last_error,conv_id,next_attempt_at,received_at,updated_at FROM ingest_events", ()
+        if status:
+            sql, args = sql + " WHERE status=?", (status,)
+        return self.q(sql + " ORDER BY received_at DESC LIMIT ?", (*args, limit))
+
+    def event_counts(self) -> dict:
+        out = {k: 0 for k in ("received", "processing", "processed", "failed", "dead")}
+        for r in self.q("SELECT status, COUNT(*) n FROM ingest_events GROUP BY status"):
+            out[r["status"]] = r["n"]
+        return out
 
     def add_llm_usage(self, cid: str | None, tin: int, tout: int, cost_inr: float) -> None:
         self.x("INSERT INTO llm_usage(conv_id,in_tokens,out_tokens,cost_inr,at) VALUES(?,?,?,?,?)", (cid, tin, tout, cost_inr, now()))

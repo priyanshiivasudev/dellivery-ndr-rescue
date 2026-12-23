@@ -1,10 +1,12 @@
-"""Eval harness (G1): replays the 300 sample conversations through the real agent against an in-process fake TMS
+"""DETERMINISTIC evaluation (G1). No LLM is used or needed: the Agent is built without one, whatever keys are in the
+environment, so this measures the rule-based NLU + workflow engine + tool layer. For the live-LLM evaluation see
+eval/live_llm_eval.py. This file replays the 300 sample conversations through the real agent against an in-process fake TMS
 (same semantics as the sandbox, with optional fault injection) and checks the resulting TMS state.
 
     python eval/run_eval.py                       # all 300, no faults
     python eval/run_eval.py --fail-rate 0.3 --lose-rate 0.3   # flaky TMS: 500s and lost write responses
 Reports: intent / entity accuracy, outcome accuracy, TMS write-back accuracy, tool success, escalation rate,
-completion rate, rescue rate, mean resolution time, AI cost per rescue (INR), plus every failure.
+completion rate, recovery-action rate (TMS write verified; not the same as a delivered/rescued shipment), mean resolution time, AI cost per action (INR), plus every failure.
 """
 from __future__ import annotations
 
@@ -81,7 +83,7 @@ def main():
     store = Store(tempfile.mktemp(suffix=".db"))
     tools = ToolBox(store, s, lambda k: TMSClient(k, "http://fake", transport=fake.transport(), sleep=lambda x: None, max_retries=8,
                                                      limiter=RateLimiter(max_calls=10**9)))
-    agent = Agent(store, tools, s)
+    agent = Agent(store, tools, s, llm=None)  # explicit: this harness never calls an LLM
     today = tools.today()
 
     res = collections.Counter()
@@ -176,6 +178,7 @@ def main():
                         if len([w for w in fake.write_log if w["awb"] == awb and w["action"] == act]) > 1)
     ev_ok = [r for r in res.items()]
     rep = {
+        "mode": "deterministic (rules only; no LLM calls; in-process fake TMS)",
         "conversations": res["total"],
         "outcome_accuracy_pct": round(100 * res["ok"] / res["total"], 1),
         "tms_writeback_accuracy_pct": round(100 * sum(by_action[k][0] for k in ("reattempt", "address_update", "prepaid", "rto", "opt_out"))
@@ -185,11 +188,11 @@ def main():
         "tool_execution_success_pct": round(100 * len(ok_runs) / max(1, len(runs)), 1),
         "escalation_rate_pct": round(100 * escalated / max(1, contacted), 1),
         "conversation_completion_pct": round(100 * res["completed"] / res["total"], 1),
-        "rescue_rate_pct_of_contacted": round(100 * rescued / max(1, contacted), 1),
+        "recovery_action_rate_pct_of_contacted": round(100 * rescued / max(1, contacted), 1),
         "double_writes": double_writes,
         "avg_wall_seconds_per_conversation": round(sum(lat) / len(lat), 3),
         "ai_cost_inr_total": round(cost, 4),
-        "ai_cost_per_rescue_inr": round(cost / rescued, 4) if rescued else None,
+        "ai_cost_per_recovery_action_inr": round(cost / rescued, 4) if rescued else None,
         "tms_requests": fake.request_count,
         "faults": {"fail_rate": a.fail_rate, "lose_response_rate": a.lose_rate},
         "sunday_cases_no_write_expected": res["sunday_cases"],
