@@ -20,7 +20,7 @@ cp .env.example .env            # set at least SECRET_KEY; EVAL_ENDPOINTS_ENABLE
 set -a; . ./.env; set +a
 .venv/bin/uvicorn app.api:get_app --factory --port 8000
 # console: http://localhost:8000/console   (open dev mode unless OPS_*_TOKEN are set)
-.venv/bin/pytest -q                                   # 53 tests
+.venv/bin/pytest -q                                   # 70 tests
 .venv/bin/python eval/run_eval.py --pack pilot_pack   # 300-chat eval (unzip the pilot pack first)
 ```
 Deploy: `Dockerfile` + `render.yaml` (Render blueprint). Set `ANTHROPIC_API_KEY` (optional), `TMS_API_KEY`, and `EVAL_ENDPOINTS_ENABLED=true`. SQLite lives at `DB_PATH`; attach a persistent disk or move to Postgres for anything beyond a demo.
