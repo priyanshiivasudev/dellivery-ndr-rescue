@@ -36,7 +36,9 @@ class Settings:
     usd_inr: float
     reminder_after_s: int
     handoff_after_reminder_s: int
-    ops_tokens: dict  # token -> role
+    ops_tokens: dict  # token -> role (all brands)
+    ops_brand_tokens: dict  # token -> {"role", "brands"}: limited to those brands
+    rto_cost_inr: float  # ASSUMPTION used for savings estimates, never a measured figure
     secret_key: str
     poll_enabled: bool
     poll_interval_s: int
@@ -67,11 +69,25 @@ def _ops_tokens() -> dict:
     return tokens
 
 
+def _ops_brand_tokens() -> dict:
+    """OPS_BRAND_TOKENS='{"<token>": {"role": "viewer", "brands": ["Plum"]}}'. Anything malformed stops startup."""
+    raw = os.getenv("OPS_BRAND_TOKENS")
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+        out = {t: {"role": v["role"], "brands": list(v["brands"])} for t, v in data.items()}
+        assert all(v["role"] in ("viewer", "agent") and v["brands"] and len(t) >= 16 for t, v in out.items())
+        return out
+    except (ValueError, KeyError, TypeError, AttributeError, AssertionError):
+        raise ConfigError("OPS_BRAND_TOKENS must map tokens of 16+ characters to {role: viewer|agent, brands: [..]}") from None
+
+
 def get_settings() -> Settings:
     return Settings(
         tms_base_url=os.getenv("TMS_BASE_URL", "https://d2fx6o52qv8n2b.cloudfront.net").rstrip("/"),
         tms_default_key=os.getenv("TMS_API_KEY") or None,
-        db_path=os.getenv("DB_PATH", str(ROOT / "data" / "ndr.db")),
+        db_path=os.getenv("DATABASE_URL") or os.getenv("DB_PATH", str(ROOT / "data" / "ndr.db")),
         eval_enabled=_bool("EVAL_ENDPOINTS_ENABLED", False),
         llm_api_key=os.getenv("LLM_API_KEY") or os.getenv("ANTHROPIC_API_KEY") or None,
         llm_provider=(os.getenv("LLM_PROVIDER") or ("openai" if os.getenv("LLM_BASE_URL") else "anthropic")).lower(),
@@ -84,6 +100,8 @@ def get_settings() -> Settings:
         reminder_after_s=_int("REMINDER_AFTER_SECONDS", 1800),
         handoff_after_reminder_s=_int("HANDOFF_AFTER_REMINDER_SECONDS", 3600),
         ops_tokens=_ops_tokens(),
+        ops_brand_tokens=_ops_brand_tokens(),
+        rto_cost_inr=float(os.getenv("RTO_COST_INR", "175")),
         secret_key=os.getenv("SECRET_KEY", ""),
         poll_enabled=_bool("POLL_ENABLED", False),
         poll_interval_s=_int("POLL_INTERVAL_SECONDS", 120),
@@ -114,6 +132,7 @@ def validate_settings(s: Settings) -> list[str]:
     errors: list[str] = []
     warnings: list[str] = []
     prod = s.app_env == "production"
+    (errors if prod else warnings).extend(f"brand config: {p}" for p in brand_config_errors())
     if s.app_env not in ("production", "development"):
         errors.append("APP_ENV must be 'production' or 'development'")
     if s.llm_provider not in ("anthropic", "openai"):
@@ -151,17 +170,57 @@ DEFAULT_BRAND = {
     "reminder_after_seconds": None,  # None = global default
     "agent_name": "Dellivery assistant",
     "rto_requires_ops_review": False,  # True: a confirmed refusal goes to a human instead of writing RTO to the TMS
+    "rto_cost_inr": None,  # ASSUMED return-freight cost per RTO for savings estimates; None = RTO_COST_INR
 }
+# used whenever configuration cannot be trusted: chat and escalate, but never change a shipment on its own
+SAFE_BRAND = {**DEFAULT_BRAND, "allowed_actions": [], "rto_requires_ops_review": True}
+ACTIONS, LANGUAGES, TONES = {"reattempt", "address", "prepaid", "rto"}, {"en", "hinglish", "hi", "ta"}, {"friendly", "formal"}
 
 
-def brand_config(brand: str) -> dict:
-    """Per-brand configuration (G2): tone, allowed actions, languages, reminder delay."""
-    cfg = dict(DEFAULT_BRAND)
+def brand_problems(cfg) -> list[str]:
+    """What is wrong with one brand section (or the default section)."""
+    if not isinstance(cfg, dict):
+        return ["section must be an object"]
+    bad = [f"unknown setting '{k}'" for k in cfg if k not in DEFAULT_BRAND]
+    for key, allowed in (("allowed_actions", ACTIONS), ("languages", LANGUAGES)):
+        v = cfg.get(key)
+        if key in cfg and not (isinstance(v, list) and set(map(str, v)) <= allowed and (v or key == "allowed_actions")):
+            bad.append(f"{key} must be a list drawn from {sorted(allowed)}")
+    if "tone" in cfg and cfg["tone"] not in TONES:
+        bad.append(f"tone must be one of {sorted(TONES)}")
+    if "rto_requires_ops_review" in cfg and not isinstance(cfg["rto_requires_ops_review"], bool):
+        bad.append("rto_requires_ops_review must be true or false")
+    for key in ("reminder_after_seconds", "rto_cost_inr"):
+        v = cfg.get(key)
+        if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0):
+            bad.append(f"{key} must be a positive number")
+    return bad
+
+
+def _brand_file() -> dict | None:
     path = Path(os.getenv("BRAND_CONFIG_PATH", str(ROOT / "config" / "brands.json")))
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        cfg.update(data.get("default", {}))
-        cfg.update(data.get("brands", {}).get(brand, {}))
     except (OSError, ValueError):
-        pass
-    return cfg
+        return None
+    return data if isinstance(data, dict) and isinstance(data.get("brands", {}), dict) else None
+
+
+def brand_config_errors() -> list[str]:
+    data = _brand_file()
+    if data is None:
+        return ["brand configuration file is missing or not valid JSON"]
+    sections = {"default": data.get("default", {}), **data.get("brands", {})}
+    return [f"{name}: {p}" for name, cfg in sections.items() for p in brand_problems(cfg)]
+
+
+def brand_config(brand: str) -> dict:
+    """Per-brand configuration (G2): tone, allowed actions, languages, reminder delay. A brand that is not listed gets the
+    default section; a missing or invalid file or section gets SAFE_BRAND."""
+    data = _brand_file()
+    if data is None:
+        return dict(SAFE_BRAND)
+    default, own = data.get("default", {}), data.get("brands", {}).get(brand, {})
+    if brand_problems(default) or brand_problems(own):
+        return dict(SAFE_BRAND)
+    return {**DEFAULT_BRAND, **default, **own}

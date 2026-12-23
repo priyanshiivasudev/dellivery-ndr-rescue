@@ -1,7 +1,9 @@
 import sqlite3
 
+import pytest
+
 from app.db import SCHEMA, Store
-from conftest import build_client, ndr
+from conftest import PG_URL, build_client, ndr
 from app.fake_tms import FakeTMS
 
 
@@ -37,6 +39,7 @@ def test_restart_does_not_resend_or_restart_an_existing_conversation(tmp_path):
     assert a["conversation_id"] == b["conversation_id"] and len(c2.app.state.store.q("SELECT id FROM messages")) == 1
 
 
+@pytest.mark.skipif(bool(PG_URL), reason="builds a SQLite file by hand; PostgreSQL upgrade is tested below")
 def test_old_database_is_migrated_in_place(tmp_path):
     path = str(tmp_path / "old.db")
     old = SCHEMA.replace(", delivered_at TEXT, delivery_checked_at TEXT", "")
@@ -48,6 +51,23 @@ def test_old_database_is_migrated_in_place(tmp_path):
     assert st.get("c1")["awb"] == "AWB1" and "delivered_at" in st.get("c1")
     Store(path)  # idempotent
     assert st.event_counts()["received"] == 0
+
+
+def test_added_columns_are_restored_on_an_older_schema(tmp_path):
+    st = Store(str(tmp_path / "up.db"))
+    st.x("ALTER TABLE conversations DROP COLUMN customer_hash")
+    st.x("ALTER TABLE ingest_events DROP COLUMN hook_event_id")
+    again = Store(str(tmp_path / "up.db"))
+    again.create_conversation(awb="A1", customer_hash="h")
+    assert again.one("SELECT customer_hash FROM conversations")["customer_hash"] == "h"
+    assert again.event_receive("e", "webhook", "A1", hook_event_id="w1")["hook_event_id"] == "w1"
+
+
+def test_opt_outs_from_an_older_database_are_backfilled(tmp_path):
+    st = Store(str(tmp_path / "bf.db"))
+    st.create_conversation(awb="A1", key_hash="k1", opted_out=1)
+    assert not st.is_suppressed("k1", "A1")
+    assert Store(str(tmp_path / "bf.db")).is_suppressed("k1", "A1")
 
 
 def test_render_blueprint_plan_and_disk_are_consistent():

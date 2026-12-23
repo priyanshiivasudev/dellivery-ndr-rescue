@@ -152,7 +152,8 @@ def norm_state(s: dict) -> dict:
 class ToolBox:
     ALLOWED = {"get_shipment", "get_conversation_history", "check_brand_config", "check_pincode", "validate_address",
                "check_delivery_slots", "schedule_reattempt", "update_address", "update_landmark", "switch_to_prepaid",
-               "record_refusal", "record_rto", "opt_out_customer", "send_message", "schedule_reminder", "cancel_reminders",
+               "record_refusal", "record_rto", "opt_out_customer", "send_message", "send_opt_out_ack", "schedule_reminder",
+               "cancel_reminders",
                "escalate_to_human", "update_conversation_state", "record_timeline_event"}
 
     def __init__(self, store: Store, settings: Settings, tms_factory: Callable[[str], TMSClient] | None = None,
@@ -222,6 +223,7 @@ class ToolBox:
     _args_record_rto = RtoArgs
     _args_record_refusal = RtoArgs
     _args_send_message = MessageArgs
+    _args_send_opt_out_ack = MessageArgs
     _args_update_conversation_state = StateArgs
     _args_escalate_to_human = EscalateArgs
     _args_schedule_reminder = ReminderArgs
@@ -240,7 +242,7 @@ class ToolBox:
     def t_get_conversation_history(self, conv: dict, limit: int = 10) -> list[dict]:
         """History for THIS shipment only (never another customer's)."""
         rows = self.store.q("SELECT m.role,m.text,m.at FROM messages m JOIN conversations c ON c.id=m.conv_id "
-                            "WHERE c.awb=? AND c.key_hash IS ? ORDER BY m.id DESC LIMIT ?", (conv["awb"], conv.get("key_hash"), limit))
+                            "WHERE c.awb=? AND COALESCE(c.key_hash,'')=COALESCE(?,'') ORDER BY m.id DESC LIMIT ?", (conv["awb"], conv.get("key_hash"), limit))
         return list(reversed(rows))
 
     def t_check_brand_config(self, conv: dict) -> dict:
@@ -251,12 +253,13 @@ class ToolBox:
             return {"pincode": pincode, "valid": False, "serviceable": False, "reason": "format"}
         try:
             r = self.tms(conv).pincode(pincode)
-        except TMSError as e:
-            raise ToolRejected(e.code, e.message)
-        except TMSUnavailable as e:
-            raise ToolUnavailable("TMS_UNAVAILABLE", str(e))
-        self.store.event(conv["id"], conv["awb"], "pincode_checked", valid=r.get("valid"), serviceable=r.get("serviceable"))
-        return {"pincode": pincode, "valid": bool(r.get("valid")), "serviceable": bool(r.get("serviceable"))}
+        except (TMSError, TMSUnavailable) as e:
+            raise ToolUnavailable("PINCODE_UNVERIFIED", str(e))
+        valid, serviceable = (r or {}).get("valid"), (r or {}).get("serviceable")
+        if not isinstance(valid, bool) or (valid and not isinstance(serviceable, bool)):
+            raise ToolUnavailable("PINCODE_UNVERIFIED", "the pincode service gave no clear answer")  # never guess either way
+        self.store.event(conv["id"], conv["awb"], "pincode_checked", valid=valid, serviceable=serviceable)
+        return {"pincode": pincode, "valid": valid, "serviceable": bool(serviceable)}
 
     def t_validate_address(self, conv: dict, line1: str, landmark: str | None, pincode: str) -> dict:
         problems = []
@@ -271,63 +274,103 @@ class ToolBox:
                 for d in days if d.weekday() != 6]
 
     # ------------------------------------------------------------------ writes
+    # TMS fields each write depends on. If one changed outside this conversation since we last saw it, we do not overwrite.
+    WATCHED = {"schedule_reattempt": ("status", "next_attempt"), "update_address": ("address",),
+               "switch_to_prepaid": ("payment_mode",), "record_rto": ("status",), "opt_out_customer": ()}
+
+    def _remember(self, cid: str, state: dict) -> None:
+        """Record the TMS state we have verified, as the baseline for detecting outside changes."""
+        ctx = dict(self.store.get(cid)["shipment_ctx"] or {})
+        ctx["seen"] = {**ctx.get("seen", {}),
+                       **{k: state[k] for k in ("status", "next_attempt", "address", "payment_mode") if k in state}}
+        self.store.update(cid, shipment_ctx=ctx)
+
     def _write(self, conv: dict, tool: str, payload: dict, call: Callable[[str], dict],
                reached: Callable[[dict], bool], guard: Callable[[dict], None] | None = None) -> dict:
         cid, awb = conv["id"], conv["awb"]
         tms = self.tms(conv)
         base = f"{tool}:{sha(payload)}"
-        n_failed = len([r for r in self.store.tool_runs(cid) if r["action_key"].startswith(base) and r["status"] == "failed"])
-        action_key = f"{base}#{n_failed}"
-        idem = f"{cid[:10]}-{sha(awb, action_key)}"
-        run = self.store.create_tool_run(cid, awb, tool, action_key, idem, redact_payload(payload))
-        if run["status"] in ("success", "noop"):
+        earlier = [r for r in self.store.tool_runs(cid) if r["tool"] == tool]
+        last = earlier[-1] if earlier else None
+        same = bool(last) and last["action_key"].startswith(base + "#")
+        if same and last["status"] in ("pending", "unknown"):
+            run = last  # outcome never settled: retry under the SAME idempotency key
+        elif same and last["status"] in ("success", "noop") and self._still_applied(tms, awb, reached):
             self.store.event(cid, awb, "tool_result", tool=tool, status="already_done")
-            return run["response"] or {}
+            return last["response"] or {}
+        else:
+            # A new request, including "go back to what I asked for before": it needs its own key, otherwise the TMS
+            # (or we) would answer with the old result without changing anything.
+            action_key = f"{base}#{len(earlier)}"
+            idem = f"{cid[:10]}-{sha(awb, action_key)}"
+            run = self.store.create_tool_run(cid, awb, tool, action_key, idem, redact_payload(payload))
         self.store.event(cid, awb, "tool_called", tool=tool, request=redact_payload(payload), idempotency_key=run["idem_key"])
+
+        def finish(status: str, state: dict | None = None, error: str | None = None, result: str | None = None, **extra):
+            self.store.finish_tool_run(run["id"], status, _keep(norm_state(state)) if state else None, error)
+            self.store.event(cid, awb, "tool_result", tool=tool, status=result or status, **extra)
+
+        def read_back() -> dict:
+            try:
+                return tms.get_shipment(awb)
+            except (TMSError, TMSUnavailable) as e:  # the write was sent: its outcome is unknown, not "nothing happened"
+                finish("unknown", error=f"write sent but read-back failed: {e}")
+                raise ToolUnavailable("WRITE_UNKNOWN", "outcome of the TMS write could not be confirmed")
+
         try:
             pre = tms.get_shipment(awb)
+            if tool != "opt_out_customer":
+                if self.store.get(cid)["opted_out"]:
+                    raise ToolRejected("OPTED_OUT", "customer opted out; no further changes")
+                if pre.get("status") == "DELIVERED":
+                    raise ToolRejected("SHIPMENT_ALREADY_DELIVERED", "shipment is already delivered")
             if guard:
                 guard(pre)
             if reached(pre):  # already in the desired state: do NOT write again
-                self.store.finish_tool_run(run["id"], "noop", _keep(norm_state(pre)))
-                self.store.event(cid, awb, "tool_result", tool=tool, status="noop_already_in_desired_state")
+                finish("noop", pre, result="noop_already_in_desired_state")
+                self._remember(cid, pre)
                 return norm_state(pre)
+            seen = (self.store.get(cid)["shipment_ctx"] or {}).get("seen") or {}
+            changed = [f for f in self.WATCHED[tool] if f in seen and f in pre and pre[f] != seen[f]]
+            if changed and run["status"] != "unknown":
+                raise ToolRejected("EXTERNAL_CHANGE", f"changed in the TMS outside this conversation: {', '.join(changed)}")
+            replays = tms.stats["replays"]
             try:
                 resp = call(run["idem_key"])
             except TMSAmbiguousWrite:
-                # Unknown outcome: read the shipment back. Only if it is NOT applied do we leave the run
-                # 'unknown' (a later retry reuses the same idempotency key).
-                post = tms.get_shipment(awb)
+                post = read_back()
                 if reached(post):
-                    self.store.finish_tool_run(run["id"], "success", _keep(norm_state(post)), "reconciled_after_ambiguous_write")
-                    self.store.event(cid, awb, "tool_result", tool=tool, status="success_reconciled")
+                    finish("success", post, "reconciled_after_ambiguous_write", result="success_reconciled")
+                    self._remember(cid, post)
                     return norm_state(post)
-                self.store.finish_tool_run(run["id"], "unknown", None, "ambiguous write, not applied per readback")
-                self.store.event(cid, awb, "tool_result", tool=tool, status="unknown")
+                odd = any(f in pre and f in post and pre[f] != post[f] for f in self.WATCHED[tool])
+                finish("unknown", error="ambiguous write; read-back shows " + ("an unexpected state" if odd else "no change"))
                 raise ToolUnavailable("WRITE_UNKNOWN", "outcome of the TMS write could not be confirmed")
-            state = norm_state(resp)
-            if not reached(state):  # response doesn't prove it: verify with a read
-                state = norm_state(tms.get_shipment(awb))
-            if not reached(state):
-                self.store.finish_tool_run(run["id"], "failed", _keep(state), "verification_failed")
-                self.store.event(cid, awb, "tool_result", tool=tool, status="verification_failed")
+            # A replayed or incomplete response does not describe the current shipment: verify with a read.
+            if tms.stats["replays"] != replays or not reached(norm_state(resp)):
+                resp = read_back()
+            if not reached(norm_state(resp)):
+                finish("failed", resp, "verification_failed")
                 raise ToolUnavailable("VERIFY_FAILED", "TMS state does not reflect the requested change")
-            self.store.finish_tool_run(run["id"], "success", _keep(state))
-            self.store.event(cid, awb, "tool_result", tool=tool, status="success_verified")
-            return state
-        except TMSError as e:
-            self.store.finish_tool_run(run["id"], "failed", None, f"{e.code}: {e.message}")
-            self.store.event(cid, awb, "tool_result", tool=tool, status="rejected", code=e.code)
+            finish("success", resp, result="success_verified")
+            self._remember(cid, resp)
+            return norm_state(resp)
+        except TMSError as e:  # a definitive refusal from the TMS
+            finish("failed", error=f"{e.code}: {e.message}", result="rejected", code=e.code)
             raise ToolRejected(e.code, e.message)
-        except TMSUnavailable as e:
-            # only reads raise TMSUnavailable (writes raise TMSAmbiguousWrite), so nothing was written: keep it retryable
-            self.store.finish_tool_run(run["id"], "pending", None, str(e))
-            self.store.event(cid, awb, "tool_result", tool=tool, status="tms_unavailable")
+        except TMSUnavailable as e:  # only the pre-read raises this here, so nothing was written
+            finish("pending", error=str(e), result="tms_unavailable")
             raise ToolUnavailable("TMS_UNAVAILABLE", str(e))
         except ToolRejected as e:
-            self.store.finish_tool_run(run["id"], "failed", None, f"{e.code}: {e.message}")
-            self.store.event(cid, awb, "tool_result", tool=tool, status="guard_rejected", code=e.code)
+            finish("failed", error=f"{e.code}: {e.message}", result="guard_rejected", code=e.code)
             raise
+
+    @staticmethod
+    def _still_applied(tms: TMSClient, awb: str, reached: Callable[[dict], bool]) -> bool:
+        try:
+            return reached(tms.get_shipment(awb))
+        except (TMSError, TMSUnavailable):
+            return False
 
     @staticmethod
     def _not_rto(state: dict) -> None:
@@ -389,18 +432,32 @@ class ToolBox:
 
     # ------------------------------------------------------------------ messaging / state
     def t_send_message(self, conv: dict, text: str, role: str = "agent") -> dict:
-        if conv.get("opted_out") and role == "agent":
+        if conv.get("opted_out"):
             self.store.event(conv["id"], conv["awb"], "message_blocked", reason="opted_out")
-            raise ToolRejected("OPTED_OUT", "customer opted out; automated messages are disabled")
+            raise ToolRejected("OPTED_OUT", "customer opted out; no messages may be sent")
         if role == "agent" and conv.get("human_owner"):
             self.store.event(conv["id"], conv["awb"], "message_blocked", reason="human_takeover")
             raise ToolRejected("HUMAN_TAKEOVER", "a human operator owns this conversation")
         if role == "agent" and PROMISE_PATTERNS.search(text):
             self.store.event(conv["id"], conv["awb"], "message_blocked", reason="promise_language")
             text = "I'm sorry, I can't help with that here. I've asked our support team to follow up with you."
-        mid = self.store.add_message(conv["id"], role, text, conv.get("language"))
+        # the insert itself re-checks opt-out / takeover, so a concurrent STOP cannot slip in between
+        mid = self.store.add_outbound(conv["id"], role, text, conv.get("language"), block_owned=role == "agent")
+        if mid is None:
+            self.store.event(conv["id"], conv["awb"], "message_blocked", reason="opted_out_or_takeover")
+            raise ToolRejected("BLOCKED", "the conversation may no longer receive this message")
         self.store.update(conv["id"], last_agent_at=_now())
         self.store.event(conv["id"], conv["awb"], "message_sent", role=role, chars=len(text))
+        return {"message_id": mid, "text": text}
+
+    def t_send_opt_out_ack(self, conv: dict, text: str, role: str = "agent") -> dict:
+        """The one message allowed after STOP. Claimed atomically, so it is sent at most once."""
+        if self.store.x("UPDATE conversations SET opt_out_ack_sent=1 WHERE id=? AND opted_out=1 AND "
+                        "COALESCE(opt_out_ack_sent,0)=0", (conv["id"],)) != 1:
+            return {}
+        mid = self.store.add_message(conv["id"], "agent", text, conv.get("language"))
+        self.store.update(conv["id"], last_agent_at=_now())
+        self.store.event(conv["id"], conv["awb"], "message_sent", role="agent", chars=len(text), purpose="opt_out_ack")
         return {"message_id": mid, "text": text}
 
     def t_update_conversation_state(self, conv: dict, state: str) -> dict:

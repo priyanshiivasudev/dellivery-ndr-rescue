@@ -1,7 +1,7 @@
 import logging
 import re
 
-from conftest import build_client, ndr
+from conftest import PG_URL, build_client, ndr
 from app.fake_tms import FakeTMS
 
 SECRET_KEY = "super-secret-tms-key-0123456789"
@@ -70,7 +70,11 @@ def test_tms_key_is_never_stored_in_clear_or_returned(tmp_path):
     for body in (c.get(f"/api/chat/{cid}/messages").text, c.get(f"/api/ops/conversations/{cid}", headers={"x-ops-token": "vwr"}).text,
                  c.get("/api/ops/metrics", headers={"x-ops-token": "vwr"}).text):
         assert SECRET_KEY not in body
-    raw = b"".join(p.read_bytes() for p in tmp_path.glob("t.db*"))
+    if PG_URL:  # no database file to read: dump every column of the tables that could hold it
+        st = c.app.state.store
+        raw = "".join(str(st.q(f"SELECT * FROM {t}")) for t in ("conversations", "messages", "timeline", "tool_runs", "ingest_events")).encode()
+    else:
+        raw = b"".join(p.read_bytes() for p in tmp_path.glob("t.db*"))
     assert SECRET_KEY.encode() not in raw and b"gAAAA" in raw  # Fernet token present, plaintext absent
 
 

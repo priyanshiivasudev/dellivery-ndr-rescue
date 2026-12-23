@@ -37,9 +37,10 @@ NDR arrives → desk agent opens a spreadsheet → calls the customer (reach rat
 |---|---|
 | **Double re-attempt** (couriers penalised) | Idempotency-Key on every write, reused on retry; read the shipment before and after; skip if already in the desired state; never resend a write of unknown outcome without reconciling |
 | TMS flaky (500s, 30 req/min) | Backoff, `Retry-After`, per-key sliding-window limiter, pagination; failed writes escalate to the desk with the confirmed action stored for one-click retry |
-| TMS has no state guards (we saw a re-attempt succeed after RTO) | The agent enforces them: never reschedule an RTO shipment; date window and Sunday rule checked locally first |
+| TMS has no state guards (we saw a re-attempt succeed after RTO) | The agent enforces them: never reschedule an RTO or delivered shipment, never overwrite a change made outside the chat; date window and Sunday rule checked locally first |
 | Legal: PII to third-party AI | Names, phones, addresses, pincodes, AWBs masked before any LLM call and in all logs; the LLM gets no tools and no shipment data |
-| STOP | Local opt-out flips first, TMS opt-out retried until it lands; no automated message can be sent afterwards |
+| STOP | Local opt-out written first (shipment and customer phone), TMS opt-out retried until it lands; one acknowledgement, then nothing |
+| Unfamiliar wording (holdout: 14/24 scenarios) | Never act without an explicit yes; re-ask, then hand to the desk; grow the phrase set from real transcripts |
 | Brand promises | Fixed templates with no promise language, plus an outbound filter that blocks refund / discount / compensation wording |
 | Mis-understood customers, abuse, fraud | Confidence-based clarification, 3-strike escalation, polite close on abuse, complaint / human request → desk |
 | Wrong language | Detection per message, sticky, switchable; brand language whitelist |

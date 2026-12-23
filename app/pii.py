@@ -8,7 +8,7 @@ from __future__ import annotations
 import logging
 import re
 
-PHONE = re.compile(r"(?<!\d)(?:\+?91[\s-]?)?[6-9]\d{9}(?!\d)")
+PHONE = re.compile(r"(?<!\d)(?:\+?91[\s-]?)?[6-9](?:[\s-]?\d){9}(?!\d)")  # also "98765 43210", "987-654-3210"
 EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
 PIN = re.compile(r"(?<!\d)\d{5,6}(?!\d)")
 LONGNUM = re.compile(r"(?<!\d)\d{7,}(?!\d)")
@@ -73,6 +73,8 @@ def install_log_masking() -> None:
         if isinstance(rec.args, tuple):
             keep0 = rec.name == "uvicorn.access"  # client ip:port, not personal data in this context
             rec.args = tuple(mask_text(x) if isinstance(x, str) and not (keep0 and i == 0) else x for i, x in enumerate(rec.args))
+        if rec.exc_info:  # tracebacks can quote customer data: format once, masked; handlers reuse exc_text
+            rec.exc_text = mask_text(logging.Formatter().formatException(rec.exc_info))
         return rec
 
     logging.setLogRecordFactory(factory)

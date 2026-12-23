@@ -19,6 +19,7 @@
   #list{max-height:68vh;overflow:auto} .row{padding:9px 12px;border-bottom:1px solid var(--line);cursor:pointer}
   .row:hover,.row.sel{background:#eef6f3} .row .t{display:flex;justify-content:space-between;gap:8px}
   .row .last{color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:13px}
+  .pill.urgent{background:#fee4e2;color:#b42318}
   .pill{display:inline-block;padding:1px 8px;border-radius:99px;font-size:11px;background:#e8ebef}
   .RESOLVED{background:#d1fadf;color:#05603a}.REFUSED{background:#fee4e2;color:#b42318}.ESCALATED{background:#fef0c7;color:#93370d}.OPTED_OUT,.CLOSED{background:#e4e7ec}
   .AWAITING_CONFIRMATION,.COLLECTING_INFORMATION{background:#dbeafe;color:#1d4ed8}
@@ -42,8 +43,13 @@
       <select id="fstate"><option value="">All states</option></select>
       <select id="freason"><option value="">All reasons</option><option>CUSTOMER_NOT_REACHABLE</option><option>ADDRESS_ISSUE</option><option>COD_NOT_READY</option><option>CUSTOMER_REFUSED</option><option>FUTURE_DELIVERY_REQUESTED</option></select>
       <select id="fbrand"><option value="">All brands</option></select>
+      <select id="foutcome"><option value="">All outcomes</option><option>reattempt_scheduled</option><option>address_updated</option><option>address_updated+reattempt_scheduled</option><option>switched_to_prepaid</option><option>rto_confirmed</option><option>refusal_pending_ops_review</option><option>opted_out</option><option>closed_abusive</option><option>needs_review_unsupported_reason</option></select>
+      <select id="fesc"><option value="">Any escalation reason</option><option>customer_requested_human</option><option>customer_complaint</option><option>repeated_misunderstanding</option><option>no_reply_after_reminder</option><option>tms_unavailable</option><option>pincode_unverified</option><option>action_failed:EXTERNAL_CHANGE</option><option>request_after_rto</option><option>not_ordered_review</option><option>rto_requires_ops_review</option></select>
+      <select id="fwb"><option value="">Any TMS write-back</option><option>confirmed</option><option>failed</option><option>unknown</option><option>pending</option><option>none</option></select>
+      <select id="flang"><option value="">All languages</option><option value="en">English</option><option value="hinglish">Hinglish</option><option value="hi">Hindi</option><option value="ta">Tamil</option></select>
       <input class="f" id="fq" placeholder="search AWB" size="12">
-      <label><input type="checkbox" id="fattn"> needs attention</label></div>
+      <label><input type="checkbox" id="fattn"> needs attention</label>
+      <label><input type="checkbox" id="furgent"> urgent queue</label></div>
       <div id="list"><div class="empty">Loading…</div></div></div>
     <div class="panel" style="margin-top:12px;padding:12px"><h3>Start a conversation</h3>
       <div class="send"><input id="sawb" placeholder="AWB"><input id="skey" placeholder="TMS API key (optional)"><button onclick="startConv()">Start</button></div>
@@ -62,21 +68,27 @@ async function api(path,opt={}){const h={'content-type':'application/json'};if(l
   const r=await fetch(path,{...opt,headers:h});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.detail||r.status);return j}
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const ago=t=>{if(!t)return'';const m=(Date.now()-new Date(t))/60000;return m<1?'now':m<60?Math.round(m)+'m':m<1440?Math.round(m/60)+'h':Math.round(m/1440)+'d'};
-async function loadMetrics(){try{const m=await api('/api/ops/metrics');const t=m.time_to_resolve_min;
+async function loadMetrics(){try{const b=$('fbrand').value;const m=await api('/api/ops/metrics'+(b?'?brand='+encodeURIComponent(b):''));const t=m.time_to_resolve_min,tr=m.time_to_recovery_min;
   const ev=m.events||{},nr=m.needs_review_unsupported_reason||{count:0};
-  const c=[['Contacted',m.contacted],['Responded',m.responded],['Agreed to an action',m.agreed_to_action],['New attempt scheduled',m.attempt_scheduled],['Recovery actions verified in TMS',m.recovery_actions],
+  const c=[['Contacted',m.contacted],['Responded',m.responded],['Agreed to an action',m.agreed_to_action],['New attempt scheduled',m.attempt_scheduled],['Recovery actions attempted',m.recovery_actions_attempted],['Recovery actions confirmed by TMS',m.recovery_actions_confirmed],['TMS ops failed / unknown',m.tms_operations.failed+' / '+m.tms_operations.unknown],
    ['Delivered (rescued, TMS-confirmed)',m.rescued+' ('+m.rescued_pct+'%)'],['RTO confirmed',m.rto_confirmed],['Escalated',m.escalated],['Needs review: unknown reason',nr.count],['Opted out',m.opted_out],
-   ['Events failed / dead',(ev.failed||0)+' / '+(ev.dead||0)],['Median time to action',t.median==null?'–':t.median+' min'],['AI cost / recovery action',m.cost_per_recovery_action_inr==null?'–':'₹'+m.cost_per_recovery_action_inr],
-   ['Potential RTO saved','₹'+m.potential_rto_saved_inr],['Confirmed RTO saved','₹'+m.estimated_rto_saved_inr]];
+   ['Events failed / dead',(ev.failed||0)+' / '+(ev.dead||0)],['Median time to resolve',t.median==null?'–':t.median+' min'],['Median time to recovery',tr.median==null?'–':tr.median+' min'],['Reminders sent',m.reminders_sent],
+   ['AI cost (actual)','₹'+m.llm.cost_inr],['AI cost / confirmed rescue',m.cost_per_rescue_inr==null?'–':'₹'+m.cost_per_rescue_inr],['Estimated RTOs avoided',m.estimated_rtos_avoided],
+   ['Potential savings (estimate, if delivered)','₹'+m.potential_rto_saved_inr],['Savings on delivered (estimate)','₹'+m.estimated_rto_saved_inr]];
   $('cards').innerHTML=c.map(([a,b])=>`<div class="card"><b>${b}</b><span>${a}</span></div>`).join('');
-  const bs=Object.keys(m.by_brand); const cur=$('fbrand').value; if($('fbrand').options.length<=1){$('fbrand').innerHTML='<option value="">All brands</option>'+bs.map(b=>`<option>${esc(b)}</option>`).join('');$('fbrand').value=cur}
+  const bs=Object.keys(m.by_brand); const cur=$('fbrand').value; if($('fbrand').options.length<=1&&!b){$('fbrand').innerHTML='<option value="">All brands</option>'+bs.map(b=>`<option>${esc(b)}</option>`).join('');$('fbrand').value=cur}
   $('role').textContent='';}catch(e){$('cards').innerHTML=`<div class="card"><span>${esc(e.message)}</span></div>`}}
-async function loadList(){const p=new URLSearchParams();for(const [k,id] of [['state','fstate'],['reason','freason'],['brand','fbrand'],['q','fq']])if($(id).value)p.set(k,$(id).value);if($('fattn').checked)p.set('needs_attention','true');
+async function loadList(){const p=new URLSearchParams();for(const [k,id] of [['state','fstate'],['reason','freason'],['brand','fbrand'],['outcome','foutcome'],['escalation','fesc'],['writeback','fwb'],['language','flang'],['q','fq']])if($(id).value)p.set(k,$(id).value);if($('fattn').checked)p.set('needs_attention','true');if($('furgent').checked)p.set('urgent','true');
   try{const j=await api('/api/ops/conversations?'+p);$('list').innerHTML=j.conversations.length?j.conversations.map(c=>`<div class="row ${c.id===sel?'sel':''}" onclick="open_('${c.id}')">
    <div class="t"><b>${esc(c.awb)} · ${esc(c.brand)}</b><span><span class="pill ${c.state}">${c.state.replace('_',' ')}</span> ${c.open_escalations?'⚠':''}</span></div>
    <div class="kv" style="margin:0">${esc(c.reason_code)} · ${esc(c.language||'?')} · ${esc(c.outcome||'in progress')} · ${ago(c.updated_at)}${c.human_owner?' · 👤 '+esc(c.human_owner):''}</div>
+   <div class="kv" style="margin:0">${esc(label(c.status_label))} · TMS ${esc(c.writeback)}${c.pending_action?' · pending '+esc(c.pending_action):''}${c.reminder_scheduled?' · ⏰ reminder':''} · customer ${mins(c.minutes_since_customer)} · us ${mins(c.minutes_since_agent)}${c.opted_out?' · <b style="color:var(--bad)">OPTED OUT</b>':''}</div>
+   ${c.priority_reasons.length?`<div>${c.priority_reasons.map(r=>`<span class="pill urgent">${esc(label(r))}</span>`).join(' ')}</div>`:''}
    <div class="last">${esc(c.last_message)}</div></div>`).join(''):'<div class="empty">No conversations match</div>'}catch(e){$('list').innerHTML=`<div class="empty">${esc(e.message)}</div>`}}
+const label=s=>String(s||'').replace(/_/g,' ');
+const mins=m=>m==null?'–':m<1?'just now':m<60?Math.round(m)+'m ago':m<1440?Math.round(m/60)+'h ago':Math.round(m/1440)+'d ago';
 async function open_(id){sel=id;await loadDetail();loadList()}
+const since=t=>t?(Date.now()-new Date(t))/60000:null;
 async function loadDetail(){if(!sel)return;try{const d=await api('/api/ops/conversations/'+sel);const c=d.conversation;const mine=c.human_owner;
   const body=tab==='messages'?`<div class="chat" id="chat">${d.messages.map(m=>`<div class="b ${m.role}"><i>${m.role} · ${new Date(m.at).toLocaleTimeString()}</i>${esc(m.text)}</div>`).join('')}</div>`
   :tab==='timeline'?`<table><tr><th>time</th><th>event</th><th>detail</th></tr>${d.timeline.map(t=>`<tr><td>${new Date(t.at).toLocaleTimeString()}</td><td><b>${esc(t.kind)}</b></td><td><code>${esc(JSON.stringify(t.detail))}</code></td></tr>`).join('')}</table>`
@@ -84,6 +96,7 @@ async function loadDetail(){if(!sel)return;try{const d=await api('/api/ops/conve
    <h3 style="margin-top:12px">Escalations</h3><table>${d.escalations.map(e=>`<tr><td>${esc(e.reason)}</td><td>${esc(e.status)}${e.owner?' · '+esc(e.owner):''}</td><td>${e.blocking?'blocking':'info'}</td></tr>`).join('')||'<tr><td>none</td></tr>'}</table>`;
   $('detail').innerHTML=`<h3>${esc(c.awb)} · ${esc(c.brand)} <span class="pill ${c.state}">${c.state}</span></h3>
    <div class="kv">${esc(c.customer_first_name)} · ${esc(c.phone_masked)} · ${esc(c.reason_code)} (${esc(c.remark)}) · lang ${esc(c.language||'?')} · workflow ${esc(c.workflow)} · outcome <b>${esc(c.outcome||'–')}</b>${c.review_flag?` · <span style="color:var(--warn)">⚑ ${esc(c.review_flag)}</span>`:''}${c.opted_out?' · <b style="color:var(--bad)">OPTED OUT</b>':''}</div>
+   <div class="kv">owner ${esc(c.human_owner||'agent (automated)')} · pending ${esc((c.pending&&c.pending.action)||'nothing')} · reminder ${c.reminder_due_at?'due '+new Date(c.reminder_due_at).toLocaleString():c.reminder_sent?'already sent':'not scheduled'} · customer last wrote ${mins(since(c.last_customer_at))} · we last wrote ${mins(since(c.last_agent_at))}${d.escalations.filter(e=>e.status!=='resolved').map(e=>' · <span style="color:var(--warn)">escalated: '+esc(label(e.reason))+'</span>').join('')}</div>
    <div class="bar"><button ${mine||c.opted_out?'disabled':''} onclick="act('takeover')">Take over</button><button class="sec" ${mine?'':'disabled'} onclick="act('resume')">Resume automation</button>
    <button class="dng" onclick="if(confirm('Close this conversation?'))act('close')">Close</button><button class="sec" onclick="act('retry')" ${(c.pending&&c.pending.action)?'':'disabled'}>Retry confirmed action</button>
    <a href="/chat/${c.id}" target="_blank"><button class="sec">Open customer chat ↗</button></a></div>
@@ -96,6 +109,6 @@ async function startConv(){try{const r=await api('/api/chat/start',{method:'POST
 async function ingest(){try{const r=await api('/api/ops/ingest',{method:'POST',body:JSON.stringify({limit:20})});$('msg').textContent='Ingest: '+JSON.stringify(r);refresh()}catch(e){$('msg').textContent=e.message}}
 async function tick(f){try{const r=await api('/api/ops/tick?force='+f,{method:'POST'});$('msg').textContent='Scheduler: '+JSON.stringify(r);refresh()}catch(e){$('msg').textContent=e.message}}
 function refresh(){loadMetrics();loadList();loadDetail()}
-['fstate','freason','fbrand','fattn'].forEach(i=>$(i).onchange=loadList);$('fq').oninput=loadList;
+['fstate','freason','fbrand','foutcome','fesc','fwb','flang','fattn','furgent'].forEach(i=>$(i).onchange=loadList);$('fbrand').onchange=()=>{loadMetrics();loadList()};$('fq').oninput=loadList;
 refresh();setInterval(()=>{loadMetrics();loadList();if(document.activeElement.id!=='reply')loadDetail()},4000);
 </script></body></html>

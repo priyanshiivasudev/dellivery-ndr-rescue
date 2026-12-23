@@ -89,6 +89,11 @@ def main():
     res = collections.Counter()
     fails, lat = [], []
     by_action = collections.defaultdict(lambda: [0, 0])
+    by_lang, by_reason = collections.defaultdict(lambda: [0, 0]), collections.defaultdict(lambda: [0, 0])
+    want_writes = {"reattempt": {"reattempt"}, "address_update": {"address"}, "prepaid": {"payment-mode"}, "rto": {"rto"},
+                   "opt_out": {"opt-out"}}
+    routing = {"ADDRESS_ISSUE": "address", "COD_NOT_READY": "prepaid", "CUSTOMER_REFUSED": "refusal",
+               "CUSTOMER_NOT_REACHABLE": "reschedule", "FUTURE_DELIVERY_REQUESTED": "reschedule"}
     for c in convs:
         g, ev = c["gold"], picked[c["conversation_id"]]
         awb, action = ev["awb"], g["action"]
@@ -143,6 +148,27 @@ def main():
             res["sunday_cases"] += 1
         res["total"] += 1
         res["ok"] += ok
+        for table, key in ((by_lang, c["language"]), (by_reason, c["reason_code"])):
+            table[key][0] += ok
+            table[key][1] += 1
+        started = next(e for e in store.timeline(cid=cid) if e["kind"] == "conversation_started")
+        res["routing_ok"] += started["detail"]["workflow"] == routing[c["reason_code"]]
+        expected = set() if sunday else want_writes.get(action, set())
+        res["action_ok"] += {w["action"] for w in writes} == expected
+        escalated_here = store.get(cid)["state"] == "ESCALATED"
+        should = action == "no_reply"
+        res["esc_tp"] += escalated_here and should
+        res["esc_fp"] += escalated_here and not should
+        res["esc_fn"] += should and not escalated_here
+        final = store.get(cid)
+        res["resolved"] += final["state"] in ("RESOLVED", "REFUSED")
+        claims = {"reattempt_scheduled": ship["status"] == "REATTEMPT_SCHEDULED",
+                  "address_updated": bool(fake.events(awb, "ADDRESS_UPDATED")),
+                  "address_updated+reattempt_scheduled": bool(fake.events(awb, "ADDRESS_UPDATED")) and ship["status"] == "REATTEMPT_SCHEDULED",
+                  "switched_to_prepaid": ship["payment_mode"].startswith("PREPAID")}
+        if final["outcome"] in claims:
+            res["claimed"] += 1
+            res["false_claims"] += not claims[final["outcome"]]
         by_action[action][0] += ok
         by_action[action][1] += 1
         lat.append(time.perf_counter() - t0)
@@ -176,7 +202,8 @@ def main():
     double_writes = sum(1 for awb in {w["awb"] for w in fake.write_log}
                         for act in ("reattempt", "address", "payment-mode", "rto", "opt-out")
                         if len([w for w in fake.write_log if w["awb"] == awb and w["action"] == act]) > 1)
-    ev_ok = [r for r in res.items()]
+    share = lambda table: {k: f"{v[0]}/{v[1]}" for k, v in sorted(table.items())}
+    pct = lambda a_, b_: round(100 * a_ / b_, 1) if b_ else None
     rep = {
         "mode": "deterministic (rules only; no LLM calls; in-process fake TMS)",
         "conversations": res["total"],
@@ -197,6 +224,18 @@ def main():
         "faults": {"fail_rate": a.fail_rate, "lose_response_rate": a.lose_rate},
         "sunday_cases_no_write_expected": res["sunday_cases"],
         "by_action": {k: f"{v[0]}/{v[1]}" for k, v in sorted(by_action.items())},
+        "outcome_by_language": share(by_lang),
+        "outcome_by_ndr_reason": share(by_reason),
+        "reason_to_workflow_routing_pct": pct(res["routing_ok"], res["total"]),
+        "tms_action_selection_pct": pct(res["action_ok"], res["total"]),
+        "escalation_precision_pct": pct(res["esc_tp"], res["esc_tp"] + res["esc_fp"]),
+        "escalation_recall_pct": pct(res["esc_tp"], res["esc_tp"] + res["esc_fn"]),
+        "conversation_resolution_rate_pct": pct(res["resolved"], res["total"]),
+        "unresolved_rate_pct": pct(res["total"] - res["resolved"], res["total"]),
+        "duplicate_action_rate_pct": pct(double_writes, len(fake.write_log)),
+        "false_recovery_claim_rate_pct": pct(res["false_claims"], res["claimed"]),
+        "ai_cost_per_conversation_inr": round(cost / res["total"], 4),
+        "cost_per_confirmed_rescue_inr": None,  # the fake and sandbox TMS never report DELIVERED
         "failures": fails,
     }
     Path(a.out).write_text(json.dumps(rep, ensure_ascii=False, indent=2), encoding="utf-8")

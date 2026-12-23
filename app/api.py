@@ -5,12 +5,10 @@ import hmac
 import json
 import logging
 import re
-import statistics
 import threading
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
-from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
@@ -19,10 +17,11 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from .config import Settings, get_settings, validate_settings
-from .db import Store
+from .db import Busy, Store
 from .engine import Agent, NotFound
 from .ingest import EventProcessor, event_id_for
 from .llm import LLMNLU
+from .opsview import conversation_list, metrics
 from .pii import install_log_masking
 from .tms import TMSClient, TMSError, TMSUnavailable
 from .tools import ToolBox, ToolRejected, ToolUnavailable
@@ -31,8 +30,6 @@ log = logging.getLogger("api")
 STATIC = Path(__file__).parent / "static"
 RANK = {"viewer": 1, "agent": 2, "admin": 3}
 CID_RE = re.compile(r"[0-9a-f]{32}")  # conversation ids are 128-bit random values: they act as bearer credentials
-RESCUE_OUTCOMES = ("reattempt_scheduled", "address_updated", "switched_to_prepaid", "address_updated+reattempt_scheduled")
-RTO_SAVING_INR = 175  # midpoint of the INR 150-200 two-way freight cost quoted in the brief
 
 
 class EvalStart(BaseModel):
@@ -159,18 +156,29 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
     def ops(min_role: str):
         def dep(authorization: str | None = Header(default=None), x_ops_token: str | None = Header(default=None),
                 x_ops_user: str | None = Header(default=None)) -> dict:
-            if not s.ops_tokens:  # dev mode (no tokens configured): open, as admin
-                return {"role": "admin", "user": x_ops_user or "dev"}
+            if not s.ops_tokens and not s.ops_brand_tokens:  # dev mode (no tokens configured): open, as admin
+                return {"role": "admin", "user": x_ops_user or "dev", "brands": None}
             token = x_ops_token or (authorization or "").removeprefix("Bearer ").strip()
-            role = s.ops_tokens.get(token)
+            scoped = s.ops_brand_tokens.get(token)
+            role = s.ops_tokens.get(token) or (scoped or {}).get("role")
             if not role:
                 raise HTTPException(401, "invalid or missing ops token")
             if RANK[role] < RANK[min_role]:
                 raise HTTPException(403, f"role '{role}' may not do this")
-            return {"role": role, "user": x_ops_user or role}
+            brands = None if token in s.ops_tokens else scoped["brands"]
+            return {"role": role, "user": x_ops_user or role, "brands": brands}
         return dep
 
+    def scoped_conv(cid: str, u: dict) -> dict:
+        """The conversation, if this operator may see it. Another brand's conversation looks like a missing one."""
+        conv = store.get(cid)
+        if not conv or (u["brands"] is not None and conv["brand"] not in u["brands"]):
+            raise HTTPException(404, "not found")
+        return conv
+
     def err(e: Exception):
+        if isinstance(e, Busy):
+            raise HTTPException(503, "conversation is busy, retry shortly", headers={"Retry-After": "5"})
         if isinstance(e, NotFound):
             raise HTTPException(404, f"not found: {e}")
         if isinstance(e, ToolRejected):
@@ -208,7 +216,9 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
 
     # ------------------------------------------------------------------ customer chat channel
     @app.post("/api/chat/start")
-    def chat_start(body: ChatStart, _: dict = Depends(ops("agent"))):
+    def chat_start(body: ChatStart, u: dict = Depends(ops("agent"))):
+        if u["brands"] is not None:
+            raise HTTPException(403, "brand-limited tokens cannot start conversations")
         key = body.tms_api_key or s.tms_default_key
         if not key:
             raise HTTPException(400, "no TMS API key supplied and none configured")
@@ -264,11 +274,14 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
             raise HTTPException(422, "awb missing or invalid")
         explicit = body.get("event_id") if isinstance(body.get("event_id"), (str, int)) else None
         ndr_id = ev.get("ndr_id") if isinstance(ev.get("ndr_id"), str) else None
-        eid = event_id_for(ndr_id, awb, str(explicit)[:100] if explicit is not None else None)
+        explicit = str(explicit)[:100] if explicit is not None else None
+        eid = event_id_for(ndr_id, awb, explicit, ev)
         prev = store.event_get(eid)
         if prev and prev["status"] == "processed":
+            if explicit:
+                store.event_receive(eid, "webhook", awb, hook_event_id=explicit)  # audit only; the row is unchanged
             return {"status": "duplicate_ignored", "event_id": eid}
-        processor.submit(eid, "webhook", awb)  # durable before anything else can fail
+        processor.submit(eid, "webhook", awb, hook_event_id=explicit)  # durable before anything else can fail
         if prev and prev["status"] == "processing":
             return {"status": "in_progress", "event_id": eid}
         bg.add_task(processor.process, eid)
@@ -281,45 +294,39 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
 
     @app.get("/api/ops/conversations")
     def ops_list(state: str | None = None, brand: str | None = None, reason: str | None = None, outcome: str | None = None,
-                 q: str | None = None, needs_attention: bool = False, limit: int = Query(100, le=500), _: dict = Depends(ops("viewer"))):
-        sql, args = ("SELECT c.id,c.awb,c.brand,c.reason_code,c.state,c.workflow,c.language,c.outcome,c.human_owner,c.customer_first_name,"
-                     "c.created_at,c.updated_at,c.contacted_at,c.resolved_at,c.misunderstood,c.reminder_sent,c.review_flag,"
-                     "(SELECT COUNT(*) FROM escalations e WHERE e.conv_id=c.id AND e.status IN ('open','taken')) AS open_escalations,"
-                     "(SELECT text FROM messages m WHERE m.conv_id=c.id ORDER BY m.id DESC LIMIT 1) AS last_message "
-                     "FROM conversations c WHERE 1=1"), []
-        for col, val in (("c.state", state), ("c.brand", brand), ("c.reason_code", reason), ("c.outcome", outcome)):
-            if val:
-                sql += f" AND {col}=?"; args.append(val)
-        if q:
-            sql += " AND (c.awb LIKE ? OR c.id=?)"; args += [f"%{q}%", q]
-        if needs_attention:
-            sql += " AND c.state='ESCALATED' AND c.human_owner IS NULL"
-        rows = store.q(sql + " ORDER BY c.updated_at DESC LIMIT ?", (*args, limit))
+                 q: str | None = None, needs_attention: bool = False, language: str | None = None, escalation: str | None = None,
+                 writeback: str | None = None, urgent: bool = False, limit: int = Query(100, ge=1, le=500),
+                 u: dict = Depends(ops("viewer"))):
+        rows = conversation_list(store, brands=u["brands"], state=state, brand=brand, reason=reason, outcome=outcome,
+                                 language=language, escalation=escalation, writeback=writeback, q=q,
+                                 needs_attention=needs_attention, urgent=urgent, limit=limit)
         return {"count": len(rows), "conversations": rows}
 
     @app.get("/api/ops/conversations/{cid}")
-    def ops_get(cid: str, _: dict = Depends(ops("viewer"))):
-        conv = store.get(cid)
-        if not conv:
-            raise HTTPException(404, "not found")
+    def ops_get(cid: str, u: dict = Depends(ops("viewer"))):
+        conv = scoped_conv(cid, u)
         return {"conversation": public(conv), "messages": store.messages(cid), "timeline": store.timeline(cid=cid),
                 "tool_runs": store.tool_runs(cid), "escalations": store.escalations(cid)}
 
     @app.get("/api/ops/shipments/{awb}/timeline")
-    def ops_timeline(awb: str, tms: bool = False, _: dict = Depends(ops("viewer"))):
+    def ops_timeline(awb: str, tms: bool = False, u: dict = Depends(ops("viewer"))):
         local = store.timeline(awb=awb)
+        conv = store.one("SELECT * FROM conversations WHERE awb=? ORDER BY created_at DESC LIMIT 1", (awb,))
+        if u["brands"] is not None:
+            allowed = {r["id"] for r in store.q("SELECT id,brand FROM conversations WHERE awb=?", (awb,)) if r["brand"] in u["brands"]}
+            local = [e for e in local if e["conv_id"] in allowed]
+            conv = conv if conv and conv["id"] in allowed else None
         out = {"awb": awb, "events": local}
-        if tms:
-            conv = store.one("SELECT * FROM conversations WHERE awb=? ORDER BY created_at DESC LIMIT 1", (awb,))
-            if conv:
-                try:
-                    out["tms_timeline"] = tools.call("get_shipment", conv["id"]).get("timeline", [])
-                except Exception as e:
-                    out["tms_timeline_error"] = type(e).__name__
+        if tms and conv:
+            try:
+                out["tms_timeline"] = tools.call("get_shipment", conv["id"]).get("timeline", [])
+            except Exception as e:
+                out["tms_timeline_error"] = type(e).__name__
         return out
 
     @app.post("/api/ops/conversations/{cid}/takeover")
     def ops_takeover(cid: str, u: dict = Depends(ops("agent"))):
+        scoped_conv(cid, u)
         try:
             return public(agent.ops_takeover(cid, u["user"]))
         except Exception as e:
@@ -327,6 +334,7 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
 
     @app.post("/api/ops/conversations/{cid}/send")
     def ops_send(cid: str, body: OpsSend, u: dict = Depends(ops("agent"))):
+        scoped_conv(cid, u)
         try:
             return agent.ops_send(cid, u["user"], body.text)
         except Exception as e:
@@ -334,6 +342,7 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
 
     @app.post("/api/ops/conversations/{cid}/resume")
     def ops_resume(cid: str, u: dict = Depends(ops("agent"))):
+        scoped_conv(cid, u)
         try:
             return public(agent.ops_resume(cid, u["user"]))
         except Exception as e:
@@ -341,6 +350,7 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
 
     @app.post("/api/ops/conversations/{cid}/close")
     def ops_close(cid: str, body: OpsNote | None = None, u: dict = Depends(ops("agent"))):
+        scoped_conv(cid, u)
         try:
             return public(agent.ops_close(cid, u["user"], (body.note if body else "")))
         except Exception as e:
@@ -348,6 +358,7 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
 
     @app.post("/api/ops/conversations/{cid}/retry")
     def ops_retry(cid: str, u: dict = Depends(ops("agent"))):
+        scoped_conv(cid, u)
         try:
             return {"messages": [{"text": m} for m in agent.ops_retry_pending(cid, u["user"])]}
         except Exception as e:
@@ -361,7 +372,9 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
         return processor.poll(key, body.limit, source="console")
 
     @app.get("/api/ops/events")
-    def ops_events(status: str | None = None, limit: int = Query(100, le=500), _: dict = Depends(ops("viewer"))):
+    def ops_events(status: str | None = None, limit: int = Query(100, le=500), u: dict = Depends(ops("viewer"))):
+        if u["brands"] is not None:
+            raise HTTPException(403, "brand-limited tokens cannot read the shared event queue")
         return {"counts": store.event_counts(), "events": store.events(status, limit)}
 
     @app.post("/api/ops/events/{event_id}/retry")
@@ -377,7 +390,11 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
         return res
 
     @app.get("/api/ops/metrics")
-    def ops_metrics(brand: str | None = None, _: dict = Depends(ops("viewer"))):
+    def ops_metrics(brand: str | None = None, u: dict = Depends(ops("viewer"))):
+        if u["brands"] is not None:
+            if brand and brand not in u["brands"]:
+                raise HTTPException(403, "not your brand")
+            return metrics(store, brand or u["brands"])
         return metrics(store, brand)
 
     # ------------------------------------------------------------------ static pages
@@ -399,89 +416,6 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
         return JSONResponse({"error": "internal error"}, status_code=500)
 
     return app
-
-
-def _mins(a: str | None, b: str | None) -> float | None:
-    try:
-        return (datetime.fromisoformat(b) - datetime.fromisoformat(a)).total_seconds() / 60
-    except (TypeError, ValueError):
-        return None
-
-
-def metrics(store: Store, brand: str | None = None) -> dict:
-    """Funnel metrics. Each stage is a different claim:
-    contacted -> responded -> agreed (customer confirmed an action) -> recovery_actions (TMS write verified)
-    -> attempt_scheduled (subset: a new delivery attempt is booked) -> delivered_confirmed (TMS reports DELIVERED).
-    Only the last one is called 'rescued'; an agreed or scheduled attempt is not a rescued shipment."""
-    where, args = ("WHERE brand=?", (brand,)) if brand else ("", ())
-    rows = store.q(f"SELECT id,brand,reason_code,state,outcome,workflow,review_flag,contacted_at,resolved_at,last_customer_at,reminder_sent,"
-                   f"opted_out,delivered_at FROM conversations {where}", args)
-    contacted = [r for r in rows if r["contacted_at"]]
-    acted = [r for r in contacted if r["outcome"] in RESCUE_OUTCOMES]
-    scheduled = [r for r in acted if "reattempt_scheduled" in r["outcome"]]
-    delivered = [r for r in acted if r["delivered_at"]]
-    rto = [r for r in contacted if r["outcome"] == "rto_confirmed"]
-    ids = {r["id"] for r in contacted}
-    agreed = {e["conv_id"] for e in store.q("SELECT DISTINCT conv_id FROM timeline WHERE kind='customer_confirmed'")} & ids
-    agreed_reattempt = {e["conv_id"] for e in store.q(
-        "SELECT DISTINCT conv_id FROM timeline WHERE kind='customer_confirmed' AND json_extract(detail,'$.action')='reattempt'")} & ids
-    ttr = sorted(m for m in (_mins(r["contacted_at"], r["resolved_at"]) for r in acted) if m is not None)
-    esc = [r for r in contacted if store.one("SELECT 1 AS x FROM escalations WHERE conv_id=? AND blocking=1", (r["id"],))]
-    runs = store.q("SELECT status FROM tool_runs")
-    ok_runs = [r for r in runs if r["status"] in ("success", "noop")]
-    cost = store.one("SELECT COALESCE(SUM(cost_inr),0) AS c, COALESCE(SUM(in_tokens),0) AS i, COALESCE(SUM(out_tokens),0) AS o, COUNT(*) AS n FROM llm_usage")
-    review = [r for r in rows if r["workflow"] == "human_review"]
-    n = len(contacted)
-
-    def pct(k):
-        return round(100 * k / n, 1) if n else 0.0
-
-    def by(field):
-        out = {}
-        for r in contacted:
-            d = out.setdefault(r[field] or "unknown", {"contacted": 0, "recovery_actions": 0, "rescued": 0})
-            d["contacted"] += 1
-            d["recovery_actions"] += r["outcome"] in RESCUE_OUTCOMES
-            d["rescued"] += bool(r["delivered_at"]) and r["outcome"] in RESCUE_OUTCOMES
-        for d in out.values():
-            d["recovery_action_pct"] = round(100 * d["recovery_actions"] / d["contacted"], 1)
-            d["rescued_pct"] = round(100 * d["rescued"] / d["contacted"], 1)
-        return out
-
-    reasons: dict[str, int] = {}
-    for r in review:
-        reasons[r["review_flag"] or "unsupported_reason:unknown"] = reasons.get(r["review_flag"] or "unsupported_reason:unknown", 0) + 1
-    return {
-        "contacted": n,
-        "responded": len([r for r in contacted if r["last_customer_at"]]),
-        "agreed_to_action": len(agreed),
-        "agreed_to_new_attempt": len(agreed_reattempt),
-        "attempt_scheduled": len(scheduled),
-        "recovery_actions": len(acted),
-        "recovery_action_pct": pct(len(acted)),
-        "delivered_confirmed": len(delivered),
-        "rescued": len(delivered),
-        "rescued_pct": pct(len(delivered)),
-        "rescue_evidence": "TMS shipment status DELIVERED after a recovery action; the sandbox TMS exposes no delivered event, so this stays 0 there",
-        "resolved": len([r for r in contacted if r["state"] in ("RESOLVED", "REFUSED")]),
-        "rto_confirmed": len(rto),
-        "escalated": len(esc),
-        "escalation_rate_pct": pct(len(esc)),
-        "needs_review_unsupported_reason": {"count": len(review), "by_reason": reasons},
-        "opted_out": len([r for r in contacted if r["opted_out"]]),
-        "no_reply_reminded": len([r for r in contacted if r["reminder_sent"]]),
-        "open": len([r for r in contacted if r["state"] in ("AWAITING_RESPONSE", "COLLECTING_INFORMATION", "AWAITING_CONFIRMATION", "CONTACTED")]),
-        "time_to_resolve_min": {"median": round(statistics.median(ttr), 2) if ttr else None,
-                                "p90": round(ttr[int(0.9 * (len(ttr) - 1))], 2) if ttr else None},
-        "tool_success_rate_pct": round(100 * len(ok_runs) / len(runs), 1) if runs else None,
-        "events": store.event_counts(),
-        "llm": {"calls": cost["n"], "tokens_in": cost["i"], "tokens_out": cost["o"], "cost_inr": round(cost["c"], 4)},
-        "cost_per_recovery_action_inr": round(cost["c"] / len(acted), 4) if acted else None,
-        "cost_per_rescue_inr": round(cost["c"] / len(delivered), 4) if delivered else None,
-        "potential_rto_saved_inr": len(acted) * RTO_SAVING_INR,  # if every recovered shipment is delivered
-        "estimated_rto_saved_inr": len(delivered) * RTO_SAVING_INR,  # only with delivery evidence
-        "by_brand": by("brand"), "by_reason": by("reason_code"),
-    }
 
 
 app = None

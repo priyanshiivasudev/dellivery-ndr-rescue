@@ -304,6 +304,28 @@ T: dict[str, dict[str, str]] = {
 TONE_FORMAL = {"en": ("Hi ", "Hello "), "hinglish": ("Hi ", "Namaste ")}
 
 
+T.update({
+    "no_guarantee": {
+        "en": "I can't promise an exact time, but I can book the day and part of the day you prefer. {reask}",
+        "hinglish": "Main exact time ka vaada nahi kar sakti, lekin aapka pasand ka din aur time slot book kar sakti hoon. {reask}",
+        "hi": "मैं सटीक समय का वादा नहीं कर सकती, पर आपका पसंदीदा दिन और समय स्लॉट बुक कर सकती हूँ। {reask}",
+        "ta": "சரியான நேரத்தை உறுதியளிக்க முடியாது, ஆனால் நீங்கள் விரும்பும் நாள் மற்றும் நேரப் பிரிவை பதிவு செய்ய முடியும். {reask}",
+    },
+    "pin_city_check": {
+        "en": "Please check: this pincode doesn't usually belong to {city}.",
+        "hinglish": "Kripya check karein: ye pincode aam taur par {city} ka nahi hota.",
+        "hi": "कृपया जाँचें: यह पिनकोड आम तौर पर {city} का नहीं होता।",
+        "ta": "தயவுசெய்து சரிபார்க்கவும்: இந்த பின்கோடு பொதுவாக {city} பகுதியைச் சேர்ந்ததல்ல.",
+    },
+    "pin_unverified": {
+        "en": "I couldn't check whether we deliver to that pincode, so I haven't changed anything. Our team will verify it and get back to you.",
+        "hinglish": "Main check nahi kar paayi ki us pincode par delivery hoti hai ya nahi, isliye kuch badla nahi hai. Hamari team verify karke aapse baat karegi.",
+        "hi": "मैं जाँच नहीं पाई कि उस पिनकोड पर डिलीवरी होती है या नहीं, इसलिए कुछ नहीं बदला है। हमारी टीम पुष्टि करके आपसे संपर्क करेगी।",
+        "ta": "அந்த பின்கோடுக்கு டெலிவரி உண்டா என்று சரிபார்க்க முடியவில்லை, அதனால் எதையும் மாற்றவில்லை. எங்கள் குழு சரிபார்த்து உங்களைத் தொடர்பு கொள்ளும்.",
+    },
+})
+
+
 def t(key: str, lang: str, tone: str = "friendly", **kw) -> str:
     lang = lang if lang in LANGS else "en"
     s = T[key][lang].format(**kw)

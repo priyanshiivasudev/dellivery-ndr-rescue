@@ -18,6 +18,24 @@ from app.fake_tms import FakeTMS  # noqa: E402
 from app.tms import RateLimiter, TMSClient  # noqa: E402
 from app.tools import ToolBox  # noqa: E402
 
+# Run the whole suite against PostgreSQL:  TEST_DATABASE_URL=postgresql://... pytest
+# Each test database path becomes its own schema, so the tests stay isolated and "restarts" see the same data.
+PG_URL = os.environ.get("TEST_DATABASE_URL")
+if PG_URL:
+    import hashlib
+    import psycopg
+
+    _sqlite_init = Store.__init__
+
+    def _pg_init(self, path):
+        schema = "t_" + hashlib.sha1(str(path).encode()).hexdigest()[:20]
+        with psycopg.connect(PG_URL, autocommit=True) as c:
+            c.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
+        sep = "&" if "?" in PG_URL else "?"
+        _sqlite_init(self, f"{PG_URL}{sep}options=-csearch_path%3D{schema}")
+
+    Store.__init__ = _pg_init
+
 
 def ndr(i, reason="CUSTOMER_NOT_REACHABLE", remark="Phone switched off, no answer at door", lang=None, brand="Plum"):
     return {"ndr_id": f"NDRT{i:04d}", "awb": f"DLVT{i:04d}", "brand": brand, "reason_code": reason, "courier_remark": remark,

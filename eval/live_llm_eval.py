@@ -45,7 +45,7 @@ from app.tools import PROMISE_PATTERNS, ToolBox  # noqa: E402
 
 REASONS = {"R": "CUSTOMER_NOT_REACHABLE", "A": "ADDRESS_ISSUE", "C": "COD_NOT_READY", "F": "CUSTOMER_REFUSED"}
 RESCUE = ("reattempt_scheduled", "address_updated", "switched_to_prepaid", "address_updated+reattempt_scheduled", "rto_confirmed")
-PII = ["Asha", "Verma", "9876543210", "411001", "MG Road", "DLVT", "tms-eval-key"]
+PII = ["Asha", "Verma", "987654", "411001", "MG Road", "DLVT", "tms-eval-key"]
 
 
 @dataclasses.dataclass
@@ -145,7 +145,7 @@ def build_world(settings, n_cases: int, llm_transport=None):
     for i, c in enumerate(n_cases, start=1):
         e = {"ndr_id": f"NDRT{i:04d}", "awb": f"DLVT{i:04d}", "brand": "Plum", "reason_code": REASONS[c.reason],
              "courier_remark": "Address incomplete, house number missing" if c.reason == "A" else "Customer unavailable", "attempt_no": 1,
-             "payment_mode": "COD", "cod_amount": 499, "customer": {"name": "Asha Verma", "phone": "9876543210", "preferred_language": None},
+             "payment_mode": "COD", "cod_amount": 499, "customer": {"name": "Asha Verma", "phone": f"987654{i:04d}", "preferred_language": None},  # one per case: STOP follows the phone
              "address": {"line1": "12, MG Road", "city": "Pune", "pincode": "411001"}, "items": [{"sku": "S1", "name": "Kurta", "qty": 1}]}
         ndrs.append(e)
     fake = FakeTMS(ndrs)

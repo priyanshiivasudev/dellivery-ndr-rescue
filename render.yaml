@@ -15,6 +15,10 @@ services:
         value: production
       - key: DB_PATH
         value: /data/ndr.db
+      # PostgreSQL instead of SQLite (keeps STOP records and idempotency across restarts without a disk): create a
+      # database, then uncomment and paste its internal connection string in the dashboard.
+      # - key: DATABASE_URL
+      #   sync: false
       - key: TRUST_PROXY
         value: "true"
       - key: EVAL_ENDPOINTS_ENABLED

@@ -1,5 +1,7 @@
 # QA and release-readiness report: Dellivery NDR Rescue
 
+> Historical: this report describes the version below. Later changes and their current results are in the [README](../README.md#results-honest-numbers).
+
 Date: 23 Dec 2026. Version tested: commit `836d7c8`, plus `0cd3079` (Render free-plan blueprint).
 Deployed instance: https://dellivery-ndr-rescue-3.onrender.com (Render free plan).
 
