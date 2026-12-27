@@ -439,6 +439,13 @@ class Store:
             (cid, awb, reason, 1 if blocking else 0, json.dumps(context, ensure_ascii=False), now()),
         )
 
+    def orphans(self) -> dict:
+        """Rows pointing at a conversation that does not exist. Relations are not enforced by foreign keys."""
+        tables = ("messages", "timeline", "tool_runs", "escalations", "llm_usage", "outbox")
+        sql = "SELECT COUNT(*) AS n FROM {t} WHERE conv_id IS NOT NULL AND conv_id NOT IN (SELECT id FROM conversations)"
+        counts = {t: int(self.one(sql.format(t=t))["n"]) for t in tables}
+        return {t: n for t, n in counts.items() if n}
+
     def escalations(self, cid: str | None = None, status: str | None = None) -> list[dict]:
         sql, args = "SELECT * FROM escalations WHERE 1=1", []
         if cid:

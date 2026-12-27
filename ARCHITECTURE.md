@@ -8,37 +8,62 @@ flowchart LR
   TMS[(TMS sandbox)]
   CUST([Customer])
   OPS([Ops desk])
+  GRADER([Graders])
 
   subgraph app[FastAPI service]
-    IN[Ingest: webhook + poller<br/>dedupe, retry, safety hold]
-    API[Eval hooks and web chat]
+    HOOK[Webhook + poller<br/>dedupe, retry]
+    GUARD{Safety guard<br/>armed?}
+    EVAL[Eval hooks<br/>no auth, eval chats only]
+    CHAT[Web chat]
     CON[Ops console API]
-    ENG[Agent engine<br/>state machine, confirm before write,<br/>reminders, escalation]
-    NLU[Rule NLU]
+    ENG[Agent engine<br/>state machine, reminders]
+    NLU[Language + intent rules]
+    ADDR[Address checks<br/>completeness, landmark, pincode, city]
+    CASE[Casework<br/>escalation, priority, next action]
+    STATS[Analytics<br/>funnel, language, money]
     TOOLS[ToolBox<br/>allowlist, validation,<br/>idempotency, verification]
     CLI[TMS client<br/>rate limit, retries]
-    CH[Channel]
+    OUT[Outbox<br/>send state, receipts]
     VOICE[Voice caller]
+    TRACE[Trace log<br/>one line per event]
   end
 
-  LLM[LLM, optional<br/>masked text only]
-  WA[WhatsApp Cloud API, optional]
-  TW[Twilio, optional]
   DB[(SQLite / PostgreSQL)]
+  LLM[LLM, optional, masked text]
+  GEO[Geocoder, optional]
+  WA[WhatsApp, optional]
+  TW[Twilio, optional]
 
-  TMS -- NDR events --> IN --> ENG
-  CUST <--> API <--> ENG
+  TMS -- NDR notice --> HOOK --> GUARD -- yes --> ENG
+  GRADER --> EVAL --> ENG
+  CUST <--> CHAT <--> ENG
   OPS <--> CON <--> ENG
   ENG --> NLU -. unsure .-> LLM
-  ENG --> TOOLS --> CLI <--> TMS
-  TOOLS --> CH -. if configured .-> WA -.-> CUST
-  ENG --> VOICE -. if configured .-> TW -.-> CUST
+  ENG --> ADDR -. if enabled .-> GEO
+  ADDR --> TOOLS
+  ENG --> CASE --> CON
+  DB --> STATS --> CON
+  ENG --> TOOLS --> CLI
+  CLI <-- canonical NDR, shipment, pincode, writes --> TMS
+  TOOLS --> OUT -.-> WA -.-> CUST
+  WA -. delivery receipts .-> OUT
+  ENG --> VOICE -.-> TW -.-> CUST
   ENG <--> DB
-  IN <--> DB
-  TOOLS <--> DB
+  ENG --> TRACE
 ```
 
-**One turn:** message → STOP check → language and intent → workflow decision → validation → ask the customer to confirm → on an explicit yes, a tool call → read the TMS back → reply. The reply says "done" only after verification.
+A webhook only says that something happened. Before contacting anyone the service reads the NDR and shipment from the TMS, and takes the NDR's identity from that record.
+
+**One turn:** message → STOP check → language and intent → workflow → validation → confirmation → tool call → TMS read-back → reply.
+
+**Four different events, never merged**
+
+| Event | Meaning | Recorded as |
+|---|---|---|
+| Customer confirmed | explicit yes to the pending action | `customer_confirmed` |
+| Action executing | write stored, then sent to the TMS | `EXECUTING_ACTION`, `tool_runs` |
+| TMS verified | the shipment shows the new state | `VERIFYING_ACTION`, `tms_write_verified` |
+| Delivered | the TMS later reports `DELIVERED` | `delivered_at`; only this counts as rescued |
 
 ## State machine
 The states are those in `app/db.py`; transitions are in `app/engine.py` and `app/tools.py`.
@@ -75,42 +100,90 @@ Transitions that apply from many states, left out of the diagram:
 * **→ `CLOSED`** on abuse, a newer NDR superseding an open case, or a desk close.
 * While `ESCALATED` or owned by a person, customer messages are stored and nothing is automated.
 
+Terminal states are `RESOLVED`, `REFUSED`, `OPTED_OUT` and `CLOSED` (a new actionable message can reopen `RESOLVED` and `CLOSED`).
+
 ## Five technical differentiators
-1. **A write is proven, not assumed.** The intent to write is stored first, the shipment is read before (skip if already done; refuse if delivered, returned, opted out or changed elsewhere), the same Idempotency-Key is reused on retry, and the result is verified or read back. "Done" is said only after that. (`app/tools.py`, `app/tms.py`)
-2. **Consent is a gate in code.** Only an explicit yes to the exact pending action executes it; a changed date or address voids it. The optional LLM cannot add a yes, has no tools, gets no shipment data and is not sent messages that may hold an address. (`app/engine.py`, `app/llm.py`)
-3. **STOP is written before anything else,** without waiting for the conversation lock, for the shipment and a keyed hash of the phone, and every outgoing insert re-checks it. (`app/db.py`)
-4. **One NDR, one conversation,** whether it arrives by webhook, poll or console: identity is taken from the TMS record, with a unique index and a database lease. (`app/identity.py`, `app/ingest.py`)
-5. **A wiped database cannot start contacting people.** Webhook, poll and bulk ingest stay held until an admin arms them. (`app/safety.py`)
+**1. Address validation** (`app/address.py`, `app/geocode.py`)
+```mermaid
+flowchart LR
+  A[Customer's text] --> B{House line and<br/>landmark complete?}
+  B -- no --> ASK[Ask for the missing part]
+  B -- yes --> C{TMS says pincode<br/>is serviceable?}
+  C -- no --> ASK
+  C -- unknown --> DESK[Desk verifies]
+  C -- yes --> D[City hint if pincode and city disagree]
+  D --> E[Customer confirms] --> F[Write and verify]
+```
+
+**2. Escalation with a case file** (`app/casework.py`, `app/opsview.py`). The desk sees why it was escalated, what was tried, context, the next action and a trace id. The urgent queue ranks unknown or failed writes, fraud concerns, human requests, outside TMS changes and complaints; third-or-later attempts and high COD value are flagged.
+
+**3. Per-language analytics** (`app/opsview.py`). Contacted, responded, resolved and escalated by detected language; percentages are hidden below 10 conversations. It does not measure whether detection was right.
+
+**4. WhatsApp readiness** (`app/whatsapp.py`). Signed webhook, 24-hour window and template rules, and an outbox: `queued → sending → accepted → sent → delivered → read`, or `retry` (429, no connection), `failed`, `unknown` (never resent), `blocked_no_template`, `cancelled`. Tested against a mock only.
+
+**5. Financial impact** (`app/opsview.py`). Recovery actions confirmed by the TMS, deliveries confirmed, estimated RTOs avoided and estimated savings (freight cost is an assumption, default ₹175 per brand setting), and AI cost when token prices are configured. Cost per rescue stays blank without delivery evidence, which the sandbox does not give.
+
+**Underneath all five:** writes are stored first, checked, sent with one Idempotency-Key and verified; consent is enforced in code; STOP is written before anything else; one NDR gets one conversation.
+
+## Startup safety guard: what it covers
+It is **not** a global off switch. It stops a new or wiped database from contacting people on its own.
+
+| Held until an admin arms | Not held |
+|---|---|
+| Webhook and polled NDRs, bulk ingest | Eval hooks |
+| Reminders for those chats | Starting one chat from the console, and its reminders or call |
+| | Replies in an existing chat, including confirmed TMS writes |
+
+The second column runs because a person or grader asked for it. Each still checks the TMS opt-out flag before contact and before writing. Phone-level opt-outs live only in the database, so after a wipe the same customer on another shipment can be contacted.
 
 ## Evaluation endpoint security boundary
-`POST /api/eval/conversations` and `POST /api/eval/conversations/{id}/messages` have **no authentication**, because the graders call them. They exist only when `EVAL_ENDPOINTS_ENABLED` is true.
+`POST /api/eval/conversations` and `POST /api/eval/conversations/{id}/messages` have **no authentication** and no evaluation token, because the graders call them with a fixed request shape. `EVAL_ENDPOINTS_ENABLED=false` removes them; turn it off when grading is over.
 
-**What limits a caller**
-* Starting a chat needs a TMS key; the server's own `TMS_API_KEY` is never used here. The TMS host is fixed by configuration.
-* The message endpoint needs a 128-bit random conversation id.
-* Chats started here are never sent over WhatsApp or voice.
-* Per-IP (1200/min) and per-conversation (120/min) limits, held in memory.
+**Limits**
+* The caller supplies a TMS key; the server's own key is never used here, and the TMS host is fixed.
+* The AWB may contain only letters, digits, `_` and `-`.
+* The message endpoint serves only conversations these hooks created (and needs their 128-bit id).
+* Never sends WhatsApp or voice.
+* At most 24 eval requests run at once (then 503); 1200 requests a minute per IP and 120 per conversation, in memory.
+* `/health` does not wait for worker threads.
 
-**What does not** (investigated 27 Dec 2026 on a local copy with a fake TMS)
-* **The conversation id is the only credential, for any conversation.** The message endpoints are not limited to eval chats, and every console user can see ids, so a read-only viewer token can act as the customer and cause a TMS write.
-* **Anyone with any TMS key can create stored conversations** that show up in the console and its metrics. Nothing expires or deletes them.
-* **Slow TMS calls block the whole service.** Requests are handled in a shared thread pool: with 45 slow eval requests in flight, `/health` waited until they finished.
-* Customer text sent here can reach the paid or quota-limited LLM; there is no spend cap.
+**Still open**
+* Anyone with a TMS key can create stored conversations that appear in the console and metrics.
+* The web chat link (`/api/chat/{id}`) of a console or webhook chat is also a bearer credential. Every console user sees ids, so a read-only viewer can act as that customer.
+* No LLM spend cap and no abuse alerting.
+* The body size limit reads `Content-Length`; a chunked body is only bounded by field lengths unless a proxy adds the header.
 
-So the public deployment is suitable for grading and demos with sandbox data, **not for real customer data**. Before wider use: put the eval hooks behind a shared secret or turn them off, restrict the public message endpoints to their own channel, cap slow work, add a daily LLM limit and a retention job.
+Suitable for grading with sandbox data, **not for real customer data**.
 
-## Data lifecycle
-| Data | Stored as | Sent to | Removed |
-|---|---|---|---|
-| TMS API key | encrypted with a key from `SECRET_KEY` | TMS | never |
-| Phone | masked and keyed hash for display and opt-out; encrypted only for numbers allowed on a phone channel; never in plain text | WhatsApp, Twilio if configured | never |
-| First name, city, item, brand | plain text | WhatsApp templates, voice script | never |
-| Name, address on file and address given in chat | plain text in the conversation row | TMS (on update); geocoder if enabled | never |
-| Message text | plain text | LLM only when rules are unsure, masked | never |
-| Timeline, tool runs, escalations | labels and write records | log lines (no message text) | never |
-| Opt-outs | hashed keys | TMS opt-out call | never |
+## Data: classification, retention and recovery
+| Data | At rest | Leaves the service to |
+|---|---|---|
+| TMS API key | encrypted | TMS |
+| Phone | masked + keyed hash; encrypted for numbers allowed on a phone channel | WhatsApp, Twilio if configured |
+| Name, city, item, brand | plain text | WhatsApp templates, voice script |
+| Address (on file, given in chat, pending) | **plain text** (`shipment_ctx`, `entities`, `pending`) | TMS; geocoder if enabled |
+| Message text | **plain text** | LLM only when unsure, masked |
+| Timeline, tool runs, escalations | labels and write records without the address | log lines, no message text |
+| Opt-outs | hashed keys | TMS opt-out call |
 
-**There is no retention period, delete endpoint or purge job.** Data goes away only when the database does: on Render's free plan that is every restart, redeploy or idle spin-down, which also erases opt-outs.
+Only the TMS key and phone numbers are encrypted; **the database as a whole is not.** The console API shows messages and addresses to signed-in operators and leaves out keys, phone ciphertext and hashes.
+
+**Retention:** nothing is deleted automatically and there is no delete endpoint. Proposed for a pilot, not implemented: purge message text and addresses 90 days after a case closes, keep opt-out hashes.
+
+**What a restart on Render Free loses** (also redeploy and idle spin-down). Docker brings the app back, not the data.
+
+| Lost | Consequence |
+|---|---|
+| Conversations and messages | history gone; old chat links return 404 |
+| Opt-outs | TMS flag still honoured per shipment; phone-level STOP forgotten |
+| Pending and unknown TMS operations | not resumed; check the TMS by hand |
+| Ingestion history | polling can see old NDRs again, held until armed |
+| Metrics | restart from zero; offline eval reports are repository files, not service data |
+
+PostgreSQL or a persistent disk is required to keep any of it; this app makes no backups.
+
+## Observability and evaluation
+Every timeline event is also one JSON log line with a trace id, without message text or addresses. Offline evaluation (`eval/`) runs against an in-process fake TMS; the HTTP eval hooks are a separate thing, used by graders against the sandbox.
 
 ## Data model
 ```mermaid
@@ -194,7 +267,7 @@ erDiagram
     text v
   }
 ```
-Only the main columns are shown; the schema is in [`app/db.py`](app/db.py). Relations are by id, not enforced foreign keys.
+Only the main columns are shown; the schema is in [`app/db.py`](app/db.py). Relations are by id without foreign keys: the app never deletes conversations, and adding constraints to existing SQLite tables means rebuilding them. `GET /api/ops/status` reports `orphaned_rows`, so damage from manual edits is visible.
 
 ## Trade-offs
 | Decision | Why | What it costs |
@@ -210,4 +283,4 @@ Only the main columns are shown; the schema is in [`app/db.py`](app/db.py). Rela
 | Web chat instead of real WhatsApp | No business verification or template approval needed | The real channels are unproven |
 
 ## With more time
-PostgreSQL on a paid plan, a real WhatsApp number and approved templates, customer phrases from real transcripts, and an independent test set.
+Signed customer chat links, a retention job, an LLM spend limit. PostgreSQL on a paid plan, a real WhatsApp number and approved templates, customer phrases from real transcripts, and an independent test set.

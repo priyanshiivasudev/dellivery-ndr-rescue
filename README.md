@@ -13,7 +13,7 @@ cp .env.example .env                       # APP_ENV=development is already set 
 set -a; . ./.env; set +a
 .venv/bin/uvicorn app.api:get_app --factory --port 8000
 # console: http://localhost:8000/console   (open while no OPS_*_TOKEN is set, development only)
-.venv/bin/pytest -q                                              # 414 tests, no network, no keys
+.venv/bin/pytest -q                                              # 420 tests, no network, no keys
 .venv/bin/ruff check . && .venv/bin/ruff format --check .         # lint and formatting (CI also runs PostgreSQL and a Docker smoke test)
 TEST_DATABASE_URL=postgresql://... .venv/bin/pytest -q          # same suite on PostgreSQL (one SQLite-only test is skipped)
 .venv/bin/python eval/run_eval.py --pack pilot_pack              # deterministic 300-chat eval (unzip the pilot pack first)

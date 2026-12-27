@@ -9,7 +9,7 @@ import re
 import threading
 import time
 from collections import defaultdict, deque
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
@@ -43,7 +43,7 @@ CID_RE = re.compile(r"[0-9a-f]{32}")  # conversation ids are 128-bit random valu
 
 
 class EvalStart(BaseModel):
-    awb: str = Field(min_length=3, max_length=64)
+    awb: str = Field(min_length=3, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")  # it becomes part of a TMS URL path
     tms_api_key: str = Field(min_length=1, max_length=300)
 
 
@@ -72,6 +72,9 @@ class Arm(BaseModel):
 class Ingest(BaseModel):
     limit: int = Field(default=20, ge=1, le=500)
     tms_api_key: str | None = None
+
+
+EVAL_MAX_CONCURRENT = 24  # of about 40 worker threads
 
 
 class SlidingLimiter:
@@ -208,29 +211,45 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
         raise e
 
     @app.get("/health")
-    def health():
+    async def health():  # async: answers even when every worker thread is waiting on the TMS
         return {"ok": True, "eval_endpoints": s.eval_enabled, "llm": s.llm_enabled}
 
     # ------------------------------------------------------------------ eval hooks (flag-gated, exact schemas)
     if s.eval_enabled:
+        # Unauthenticated by requirement, so they may not use up every worker thread.
+        eval_slots = threading.BoundedSemaphore(EVAL_MAX_CONCURRENT)
+
+        @contextmanager
+        def eval_slot():
+            if not eval_slots.acquire(blocking=False):
+                raise HTTPException(503, "too many evaluation requests in progress", headers={"Retry-After": "5"})
+            try:
+                yield
+            finally:
+                eval_slots.release()
 
         @app.post("/api/eval/conversations")
         def eval_start(body: EvalStart, request: Request):
             limit_public(request)
-            try:
-                cid, msgs = agent.start(body.awb, body.tms_api_key, source="eval")
-            except Exception as e:
-                err(e)
+            with eval_slot():
+                try:
+                    cid, msgs = agent.start(body.awb, body.tms_api_key, source="eval")
+                except Exception as e:
+                    err(e)
             return {"conversation_id": cid, "messages": [{"text": m} for m in msgs]}
 
         @app.post("/api/eval/conversations/{cid}/messages")
         def eval_message(cid: str, body: EvalMessage, request: Request):
             valid_cid(cid)
             limit_public(request, cid)
-            try:
-                replies = agent.handle(cid, body.text, body.message_id)
-            except Exception as e:
-                err(e)
+            conv = store.get(cid)
+            if not conv or conv["source"] != "eval":  # kept apart from console, webhook and poll conversations
+                raise HTTPException(404, "not found")
+            with eval_slot():
+                try:
+                    replies = agent.handle(cid, body.text, body.message_id)
+                except Exception as e:
+                    err(e)
             return {"messages": [{"text": m} for m in replies]}
 
     # ------------------------------------------------------------------ customer chat channel
@@ -366,7 +385,7 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
         return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="milliseconds")
 
     def public(conv: dict) -> dict:
-        d = {k: v for k, v in conv.items() if k not in ("key_enc", "key_hash", "shipment_ctx")}
+        d = {k: v for k, v in conv.items() if k not in ("key_enc", "key_hash", "shipment_ctx", "phone_enc", "customer_hash")}
         return d
 
     @app.get("/api/ops/conversations")
@@ -509,6 +528,7 @@ def create_app(settings: Settings | None = None, tms_factory: Callable[[str], TM
             "automation": automation_state(store, s),
             "eval_endpoints": s.eval_enabled,
             "polling": s.poll_enabled,
+            "orphaned_rows": store.orphans(),
         }
 
     @app.post("/api/ops/safety/arm")
