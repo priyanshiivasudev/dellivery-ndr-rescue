@@ -2,6 +2,8 @@
 
 An agent that contacts the customer of a failed delivery (NDR) on a WhatsApp-style web chat, in their language (English, Hinglish, Hindi, Tamil), fixes the problem (new slot, corrected address, switch to prepaid, or confirmed return) and writes the verified result back to the TMS exactly once. Ops get a live console with takeover and metrics.
 
+**Live demo:** <https://dellivery-ndr-rescue-3.onrender.com> (ops console at [/console](https://dellivery-ndr-rescue-3.onrender.com/console), token required). Free hosting: the first request after an idle spell is slow.
+
 ```
 TMS NDR feed (poll + webhook) ──► ingest ──► Agent orchestrator ◄──► Customer chat (/chat/{id})
                                                 │  ▲                    Eval hooks (/api/eval/...)
