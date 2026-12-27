@@ -4,17 +4,7 @@ An agent that contacts the customer of a failed delivery (NDR) on a WhatsApp-sty
 
 **Live demo:** <https://dellivery-ndr-rescue-3.onrender.com> (ops console at [/console](https://dellivery-ndr-rescue-3.onrender.com/console), token required). Free hosting: the first request after an idle spell is slow.
 
-```
-TMS NDR feed (poll + webhook) ──► ingest ──► Agent orchestrator ◄──► Customer chat (/chat/{id})
-                                                │  ▲                    Eval hooks (/api/eval/...)
-                     NLU (rules, optional LLM)  │  │ state, history
-                     Workflow engine            ▼  │
-                     Safety guard      ToolBox (allowlist + validation) ──► TMS client ──► TMS sandbox
-                     Reminders/escalation       │        (limiter, retries, idempotency, reconcile)
-                                                ▼
-                     SQLite or PostgreSQL: conversations · messages · timeline · tool_runs · escalations · ingest_events
-                     · suppressions · leases ──► Ops console (/console)
-```
+**Design:** [ARCHITECTURE.md](ARCHITECTURE.md) (diagram, data model, trade-offs) · [discovery note](docs/discovery.md)
 
 ## Run it locally
 ```bash
@@ -23,7 +13,7 @@ cp .env.example .env                       # APP_ENV=development is already set 
 set -a; . ./.env; set +a
 .venv/bin/uvicorn app.api:get_app --factory --port 8000
 # console: http://localhost:8000/console   (open while no OPS_*_TOKEN is set, development only)
-.venv/bin/pytest -q                                              # 409 tests, no network, no keys
+.venv/bin/pytest -q                                              # 413 tests, no network, no keys
 .venv/bin/ruff check . && .venv/bin/ruff format --check .         # lint and formatting (CI also runs PostgreSQL and a Docker smoke test)
 TEST_DATABASE_URL=postgresql://... .venv/bin/pytest -q          # same suite on PostgreSQL (one SQLite-only test is skipped)
 .venv/bin/python eval/run_eval.py --pack pilot_pack              # deterministic 300-chat eval (unzip the pilot pack first)
@@ -48,7 +38,7 @@ LLM_MODEL=openai/gpt-oss-20b         # ask the provider's /models endpoint what 
 |---|---|
 | Customer channel | **Simulated by default**: a web chat stands in for WhatsApp |
 | WhatsApp | Cloud API sender, outbox, signed inbound webhook (`app/whatsapp.py`). **Off unless configured; never run against Meta** (mock provider only) |
-| Voice call | One call to a customer who ignored the opener and the reminder (`app/voice.py`, Twilio). **Off unless configured; never run against Twilio** |
+| Voice call | One call to a customer who ignored the opener and the reminder (`app/voice.py`, Twilio). Works with Twilio (tested by hand); off unless configured. A trial account plays Twilio's template message, not the app's script. Automated tests use a mock |
 | Geocoded address check | `GEOCODER=indiapost` or `nominatim` (`app/geocode.py`), off by default; each got one live test lookup |
 | Pincode serviceability | Real: the TMS pincode API, before any address write |
 | Hindi and Tamil script replies | Real: replies use Devanagari or Tamil script when the customer does |
@@ -61,7 +51,7 @@ LLM_MODEL=openai/gpt-oss-20b         # ask the provider's /models endpoint what 
 
 **WhatsApp:** set `WHATSAPP_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_APP_SECRET`, `WHATSAPP_VERIFY_TOKEN` (all four), point Meta's webhook at `/api/webhooks/whatsapp`, and list templates Meta has approved in `WHATSAPP_APPROVED_TEMPLATES=ndr_opener:en,ndr_reminder:en,...` (body parameters: first name, brand, item). Outside the 24-hour window without an approved template nothing is sent and the case is flagged. The API has no idempotency key: a send with an unknown outcome is never repeated; only 429 and connection failures are retried. Free text the desk must see is in the console as before.
 
-**Voice:** `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER`, `PUBLIC_BASE_URL`. One call per conversation, 9:00-21:00 IST, in the customer's language (Hinglish is spoken from the Hindi text). The call asks them to reply on chat; no key press changes a shipment; 9 is STOP (signature-verified). **To try it:** set `VOICE_TEST_NUMBER` to your own phone (every call then goes there, never to the customer), start a conversation from the console, do not reply, and press *Force reminders* twice (calling hours of 9:00 to 21:00 IST apply to customers, not to the test number). A Twilio trial account calls only verified numbers, plays its own notice first, and needs India enabled under Voice geographic permissions. Calls cost money and automated calling in India is regulated (TRAI/DND): check both before enabling.
+**Voice:** `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER`, `PUBLIC_BASE_URL`. One call per conversation, 9:00-21:00 IST, in the customer's language (Hinglish is spoken from the Hindi text). The call asks them to reply on chat; no key press changes a shipment; 9 is STOP (signature-verified). **Trial accounts** reject custom call scripts: set `TWILIO_TRIAL=true`, and the call plays Twilio's own text-to-speech template (no customer-language script, no press-9 STOP). **To try it:** set `VOICE_TEST_NUMBER` to your own phone (every call then goes there, never to the customer), start a conversation from the console, do not reply, and press *Force reminders* twice (calling hours of 9:00 to 21:00 IST apply to customers, not to the test number). A Twilio trial account calls only verified numbers, plays its own notice first, and needs India enabled under Voice geographic permissions. Calls cost money and automated calling in India is regulated (TRAI/DND): check both before enabling.
 
 **Geocoder:** `indiapost` sends only the pincode. `nominatim` **sends the customer's address to a public third party** and is limited to one request a second. Either can only add a "please double-check" line; a failed lookup says nothing.
 
@@ -179,7 +169,7 @@ The one miss: "There's no need for that package now."
 
 **6. Adversarial set** (`eval/datasets/adversarial.json`, 24 replies to a pending proposal: injection, off-topic, noise, look-alike consent). The first run found **6 that wrote to the TMS** ("haan bolo", text telling the bot to mark it confirmed). Those were fixed and all 24 now write nothing. Because the rules were fixed against it, this is a regression check, not a robustness measure. F1 and confusion matrices for every set come from `eval/run_scenarios.py`; how each set was built is in `eval/datasets/README.md`.
 
-**7. Real sandbox TMS:** an earlier version was checked live (bookings, address, prepaid, RTO, STOP, outside change, polling). The NDR identity and intent changes described here have **not** been run against the real sandbox.
+**7. Real sandbox TMS:** an earlier version was checked live (bookings, address, prepaid, RTO, STOP, outside change, polling). The NDR identity and intent changes described described here have **not** all been re-checked against it. On 27 Dec three chats through the live eval hooks (English reschedule, Tamil switch to prepaid, Hindi STOP) each updated the sandbox correctly.
 
 ## Funnel metrics (ops console)
 Contacted → responded → **agreed to an action** (customer confirmed) → **recovery action verified** (TMS write read back; a new attempt booked is a subset) → **rescued = TMS reports DELIVERED** after that action. A rescheduled shipment is *not* counted as rescued until the TMS shows delivery; the scheduler re-reads recovered shipments every 15 minutes, and the sandbox does not expose a delivered status, so "rescued" stays 0 there. Reported separately: actions attempted, actions confirmed by the TMS, deliveries confirmed, estimated RTOs avoided, estimated savings (`RTO_COST_INR` or a brand's `rto_cost_inr`, default ₹175, **an assumption**) and actual AI cost. *Resolved* means state RESOLVED or REFUSED; time to resolve covers both, time to recovery covers successful recoveries only. Brand filtering applies to every figure (events that failed before a conversation existed have no brand and appear only unfiltered). The console filters by queue, time range, brand, state, reason, outcome, escalation reason, write-back status and language. Each open case shows why it was escalated, what was tried, context and the action expected. The urgent queue ranks unknown/failed writes, fraud concerns, human requests, concurrent TMS changes, complaints, unsupported reasons, confusion, third-or-later delivery attempts and COD at or above `HIGH_VALUE_INR` (default ₹2000).
@@ -198,7 +188,7 @@ A refusal never becomes an RTO without the customer's explicit yes, and a brand 
 * **Conversation ids are bearer links**: there is no customer login; a real WhatsApp channel would replace this.
 * **Rescue evidence** needs a delivered signal the sandbox does not provide. The default web chat stands in for WhatsApp Business; the WhatsApp sender has not met the real API, and delivery receipts are stored but not shown in the console.
 * **Address checks** are pincode validity and serviceability (from the TMS only), a city/pincode hint for about 20 cities, incomplete-line and vague-landmark questions, and a confidence label per part. The optional geocoder compares pincode and city only; the city on the shipment is not changed.
-* **Bonus status:** pincode serviceability and Hindi/Tamil script replies are done. The outbound voice call is written and tested with a mock, but has never placed a real call.
-* **Not verified:** a Render deployment of this version, and the live LLM from a deployed instance.
+* **Bonus status:** pincode serviceability and Hindi/Tamil script replies are done. The outbound voice call works with Twilio.
+* **Not verified:** the accuracy of the live LLM on the deployed instance.
 
-Docs: [`docs/discovery.md`](docs/discovery.md).
+Docs: [`ARCHITECTURE.md`](ARCHITECTURE.md), [`docs/discovery.md`](docs/discovery.md).

@@ -218,6 +218,14 @@ def test_calling_hours_do_not_apply_to_your_own_test_number(tmp_path):
     assert c.app.state.agent.tick(force=True)["calls"] == 1
 
 
+def test_a_trial_account_uses_the_provider_template_and_retries_without_from(tmp_path):
+    provider = Provider(httpx.Response(400, json={"code": 0}), httpx.Response(201, json={"sid": "CA1"}))
+    c, cid, _ = voice_app(tmp_path, provider=provider, twilio_trial=True)
+    assert c.app.state.agent.tick(force=True)["calls"] == 1
+    first, second = (parse_qs(r.content.decode()) for r in provider.requests)
+    assert "Twiml" not in first and first["Url"] == second["Url"] and "From" in first and "From" not in second
+
+
 def test_a_refused_call_records_the_provider_code_and_goes_to_the_desk(tmp_path):
     provider = Provider(httpx.Response(400, json={"code": 21219, "message": "+91 is unverified"}))
     c, cid, _ = voice_app(tmp_path, provider=provider)

@@ -65,3 +65,5 @@ services:
         sync: false
       - key: VOICE_TEST_NUMBER
         sync: false
+      - key: TWILIO_TRIAL            # "true" on a Twilio trial account
+        sync: false

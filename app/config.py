@@ -68,6 +68,7 @@ class Settings:
     twilio_token: str | None = None
     twilio_from: str | None = None
     public_base_url: str | None = None
+    twilio_trial: bool = False  # trial account: Twilio's template message instead of our script
     voice_test_number: str | None = None  # every voice call goes here instead of to the customer
     outreach_allowlist: frozenset = frozenset()  # last 10 digits
     outreach_allow_all: bool = False
@@ -150,6 +151,7 @@ def get_settings() -> Settings:
         twilio_from=os.getenv("TWILIO_FROM_NUMBER") or None,
         public_base_url=(os.getenv("PUBLIC_BASE_URL") or "").rstrip("/") or None,
         voice_test_number=os.getenv("VOICE_TEST_NUMBER") or None,
+        twilio_trial=_bool("TWILIO_TRIAL", False),
         outreach_allowlist=frozenset(d[-10:] for d in ("".join(c for c in n if c.isdigit()) for n in os.getenv("OUTREACH_ALLOWLIST", "").split(",")) if len(d) >= 10),
         outreach_allow_all=_bool("OUTREACH_ALLOW_ALL", False),
         geocoder=(os.getenv("GEOCODER") or "off").strip().lower(),

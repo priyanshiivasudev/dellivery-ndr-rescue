@@ -24,6 +24,8 @@ from .outreach import last10, reachable_number
 log = logging.getLogger("voice")
 IST = ZoneInfo("Asia/Kolkata")
 CALL_HOURS = range(9, 21)  # IST
+# Trial accounts may not send their own TwiML: only Twilio's template URLs are accepted.
+TRIAL_TEMPLATE = "https://webhooks.twilio.com/v1/Voice/Template/voice_text_to_speech"
 SPEECH = {"en": "en-IN", "hi": "hi-IN", "hinglish": "hi-IN", "ta": "ta-IN"}
 
 
@@ -56,11 +58,15 @@ class VoiceCaller:
         """placed | failed | unknown | skipped. The claim is made first, so a conversation is dialled at most once."""
         if self.store.x("UPDATE conversations SET voice_called_at=? WHERE id=? AND voice_called_at IS NULL AND opted_out=0 AND human_owner IS NULL", (now(), conv["id"])) != 1:
             return "skipped"
-        data = {"To": f"+{self.number(conv)}", "From": self.s.twilio_from, "Twiml": self.twiml(conv)}
+        data = {"To": f"+{self.number(conv)}", "From": self.s.twilio_from}
+        data.update({"Url": TRIAL_TEMPLATE} if self.s.twilio_trial else {"Twiml": self.twiml(conv)})
         url = f"https://api.twilio.com/2010-04-01/Accounts/{self.s.twilio_sid}/Calls.json"
         detail = {"test_number": True} if self.s.voice_test_number else {}
         try:
-            r = self.http.post(url, data=data, auth=(self.s.twilio_sid, self.s.twilio_token))
+            auth = (self.s.twilio_sid, self.s.twilio_token)
+            r = self.http.post(url, data=data, auth=auth)
+            if r.status_code == 400 and self.s.twilio_trial:  # nothing was placed; trials may also refuse a chosen From
+                r = self.http.post(url, data={"To": data["To"], "Url": TRIAL_TEMPLATE}, auth=auth)
             result = "placed" if r.status_code < 300 else "unknown" if r.status_code >= 500 else "failed"
             if r.status_code >= 300:
                 detail.update(http_status=r.status_code, provider_code=_error_code(r))
