@@ -14,6 +14,7 @@ import pytest
 from app.config import ConfigError, get_settings, validate_settings
 from app.fake_tms import FakeTMS
 from app.geocode import Geocoder
+from app.pii import mask_text
 from app.tools import IST
 from app.voice import VoiceCaller
 from app.whatsapp import WhatsAppChannel
@@ -233,3 +234,14 @@ def test_a_refused_call_records_the_provider_code_and_goes_to_the_desk(tmp_path)
     events = c.app.state.store.q("SELECT detail FROM timeline WHERE conv_id=? AND kind='voice_call'", (cid,))
     assert events[0]["detail"]["provider_code"] == 21219 and "unverified" not in str(events[0]["detail"])
     assert c.app.state.store.get(cid)["state"] == "ESCALATED"
+
+
+def test_the_raw_phone_number_is_stored_nowhere(world):
+    cid, _ = world.start(1)
+    for text in ("please deliver tomorrow morning", "yes"):
+        world.agent.handle(cid, text)
+    store = world.agent.store
+    tables = ("conversations", "messages", "timeline", "tool_runs", "escalations", "ingest_events", "llm_usage", "suppressions", "outbox")
+    for table in tables:
+        assert NUMBER not in str(store.q(f"SELECT * FROM {table}")), table
+    assert NUMBER not in mask_text(f"call me on {NUMBER}") and "43210" not in mask_text("+91 98765 43210")

@@ -13,7 +13,7 @@ cp .env.example .env                       # APP_ENV=development is already set 
 set -a; . ./.env; set +a
 .venv/bin/uvicorn app.api:get_app --factory --port 8000
 # console: http://localhost:8000/console   (open while no OPS_*_TOKEN is set, development only)
-.venv/bin/pytest -q                                              # 413 tests, no network, no keys
+.venv/bin/pytest -q                                              # 414 tests, no network, no keys
 .venv/bin/ruff check . && .venv/bin/ruff format --check .         # lint and formatting (CI also runs PostgreSQL and a Docker smoke test)
 TEST_DATABASE_URL=postgresql://... .venv/bin/pytest -q          # same suite on PostgreSQL (one SQLite-only test is skipped)
 .venv/bin/python eval/run_eval.py --pack pilot_pack              # deterministic 300-chat eval (unzip the pilot pack first)
@@ -121,7 +121,7 @@ Flow rule: **NLU → workflow decision → backend validation → explicit custo
 ## Safety and security
 * **Webhook:** `POST /api/webhooks/tms` requires `X-Webhook-Secret` (constant-time compare). With no `WEBHOOK_SECRET` configured it answers 503 in production and is open only when `APP_ENV=development`.
 * **Startup validation (`validate_settings`):** production refuses to start with a missing/short/default `SECRET_KEY`, no admin ops token, short tokens, a bad `LLM_PROVIDER`, an LLM key without a model, or a non-https LLM URL.
-* **PII:** names, phones (including spaced forms), emails, addresses, pincodes, AWBs, conversation ids and key-like strings are masked in LLM prompts and log records, including tracebacks. **A message that may contain an address is never sent to the LLM**, because a new address cannot be masked reliably. Tool-run records keep the shape of a write, not the address. Phones are stored masked plus a keyed hash; the TMS key is Fernet-encrypted.
+* **PII:** names, phones (including spaced forms), emails, addresses, pincodes, AWBs, conversation ids and key-like strings are masked in LLM prompts and log records, including tracebacks. **A message that may contain an address is never sent to the LLM**, because a new address cannot be masked reliably. Tool-run records keep the shape of a write, not the address. Phones are stored masked plus a keyed hash (encrypted only for numbers allowed on a phone channel); the TMS key is Fernet-encrypted.
 * **Consent:** a write needs an explicit yes or go-ahead to exactly the pending action. "ok", "fine", "hmm", "ठीक है", "சரி", questions, "yes but…" and "wait" are not consent; a changed date or address voids the earlier proposal; a model can never supply consent; a proposal does not survive a human takeover; the desk can only retry an action the customer confirmed. A conditional or self-contradicting refusal gets a question, not an action.
 * **STOP:** written to the database *before* anything else, without waiting for the conversation lock. It clears pending actions and timers, suppresses the shipment and the same customer phone (per TMS key) including future starts, and allows exactly one acknowledgement. Every outgoing insert re-checks the flag in the same SQL statement. The TMS is told afterwards and retried until it lands; a TMS outage never re-enables messaging. Changing `SECRET_KEY` breaks phone matching (shipment-level suppression still holds).
 * **Concurrency:** each conversation and shipment start is serialised by a thread lock plus an expiring database lease, so several processes sharing one database cannot double-act. Reminders are claimed atomically.

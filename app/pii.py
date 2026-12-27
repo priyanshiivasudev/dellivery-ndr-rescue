@@ -45,12 +45,13 @@ def mask_phone(phone: str | None) -> str | None:
 
 
 def known_fragments(ndr: dict | None) -> list[str]:
-    """Name, phone and address strings from the NDR event that must never reach a third party."""
+    """Name and address strings from the NDR event that must never reach a third party. These are stored with the
+    conversation, so the phone number is left out: mask_text() removes any phone number by pattern."""
     if not ndr:
         return []
     cust = ndr.get("customer") or {}
     addr = ndr.get("address") or {}
-    frags = [cust.get("name"), cust.get("phone"), addr.get("line1"), addr.get("landmark")]
+    frags = [cust.get("name"), addr.get("line1"), addr.get("landmark")]
     name = (cust.get("name") or "").split()
     frags += name
     return [f for f in frags if f]
