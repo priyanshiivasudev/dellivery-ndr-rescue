@@ -204,3 +204,19 @@ def test_hindi_and_tamil_script_get_script_replies(world):
         cid, _ = world.start(n)
         reply = " ".join(world.agent.handle(cid, text))
         assert sum(low <= ch <= high for ch in reply) > 10, reply
+
+
+def test_the_test_number_receives_the_call_instead_of_the_customer(tmp_path):
+    c, cid, provider = voice_app(tmp_path, outreach_allowlist=frozenset(), voice_test_number="+91 91234 56789")
+    assert c.app.state.agent.tick(force=True)["calls"] == 1
+    assert parse_qs(provider.requests[0].content.decode())["To"] == ["+919123456789"]
+    assert c.app.state.store.get(cid)["phone_enc"] is None
+
+
+def test_a_refused_call_records_the_provider_code_and_goes_to_the_desk(tmp_path):
+    provider = Provider(httpx.Response(400, json={"code": 21219, "message": "+91 is unverified"}))
+    c, cid, _ = voice_app(tmp_path, provider=provider)
+    c.app.state.agent.tick(force=True)
+    events = c.app.state.store.q("SELECT detail FROM timeline WHERE conv_id=? AND kind='voice_call'", (cid,))
+    assert events[0]["detail"]["provider_code"] == 21219 and "unverified" not in str(events[0]["detail"])
+    assert c.app.state.store.get(cid)["state"] == "ESCALATED"

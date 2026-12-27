@@ -54,3 +54,14 @@ services:
         sync: false
       - key: POLL_ENABLED          # keep "false" until you want the poller; webhooks are the primary channel
         value: "false"
+      # --- optional voice calls (leave empty to keep them off). See README > Phone channels
+      - key: TWILIO_ACCOUNT_SID
+        sync: false
+      - key: TWILIO_AUTH_TOKEN
+        sync: false
+      - key: TWILIO_FROM_NUMBER
+        sync: false
+      - key: PUBLIC_BASE_URL
+        sync: false
+      - key: VOICE_TEST_NUMBER
+        sync: false

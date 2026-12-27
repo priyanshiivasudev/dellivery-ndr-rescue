@@ -68,6 +68,7 @@ class Settings:
     twilio_token: str | None = None
     twilio_from: str | None = None
     public_base_url: str | None = None
+    voice_test_number: str | None = None  # every voice call goes here instead of to the customer
     outreach_allowlist: frozenset = frozenset()  # last 10 digits
     outreach_allow_all: bool = False
     geocoder: str = "off"  # off | indiapost | nominatim (app/geocode.py)
@@ -148,6 +149,7 @@ def get_settings() -> Settings:
         twilio_token=os.getenv("TWILIO_AUTH_TOKEN") or None,
         twilio_from=os.getenv("TWILIO_FROM_NUMBER") or None,
         public_base_url=(os.getenv("PUBLIC_BASE_URL") or "").rstrip("/") or None,
+        voice_test_number=os.getenv("VOICE_TEST_NUMBER") or None,
         outreach_allowlist=frozenset(d[-10:] for d in ("".join(c for c in n if c.isdigit()) for n in os.getenv("OUTREACH_ALLOWLIST", "").split(",")) if len(d) >= 10),
         outreach_allow_all=_bool("OUTREACH_ALLOW_ALL", False),
         geocoder=(os.getenv("GEOCODER") or "off").strip().lower(),
@@ -177,7 +179,9 @@ def validate_settings(s: Settings) -> list[str]:
         errors.append("voice calls need TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM_NUMBER and PUBLIC_BASE_URL together")
     if s.public_base_url and not s.public_base_url.startswith("https://"):
         errors.append("PUBLIC_BASE_URL must be an https:// URL")
-    if (s.whatsapp_token or s.twilio_sid) and not (s.outreach_allowlist or s.outreach_allow_all):
+    if s.voice_test_number and len("".join(ch for ch in s.voice_test_number if ch.isdigit())) < 10:
+        errors.append("VOICE_TEST_NUMBER must be a phone number with at least 10 digits")
+    if (s.whatsapp_token or (s.twilio_sid and not s.voice_test_number)) and not (s.outreach_allowlist or s.outreach_allow_all):
         warnings.append("a phone channel is configured but OUTREACH_ALLOWLIST is empty: no number will be contacted")
     if s.geocoder not in ("off", "indiapost", "nominatim"):
         errors.append("GEOCODER must be 'off', 'indiapost' or 'nominatim'")

@@ -19,7 +19,7 @@ import httpx
 from . import i18n as I
 from .config import Settings
 from .db import Store, now
-from .outreach import reachable_number
+from .outreach import last10, reachable_number
 
 log = logging.getLogger("voice")
 IST = ZoneInfo("Asia/Kolkata")
@@ -32,8 +32,14 @@ class VoiceCaller:
         self.store, self.s = store, settings
         self.http = httpx.Client(transport=transport, timeout=10)
 
+    def number(self, conv: dict) -> str | None:
+        """VOICE_TEST_NUMBER, when set, receives every call instead of the customer: sandbox numbers are made up."""
+        if self.s.voice_test_number:
+            return f"91{last10(self.s.voice_test_number)}" if conv.get("source") != "eval" else None
+        return reachable_number(self.s, conv)
+
     def eligible(self, conv: dict) -> bool:
-        return bool(not conv.get("voice_called_at") and not conv.get("opted_out") and not conv.get("human_owner") and reachable_number(self.s, conv))
+        return bool(not conv.get("voice_called_at") and not conv.get("opted_out") and not conv.get("human_owner") and self.number(conv))
 
     def script(self, conv: dict) -> tuple[str, str]:
         code = SPEECH.get(conv.get("language") or "en", "en-IN")
@@ -50,17 +56,28 @@ class VoiceCaller:
         """placed | failed | unknown | skipped. The claim is made first, so a conversation is dialled at most once."""
         if self.store.x("UPDATE conversations SET voice_called_at=? WHERE id=? AND voice_called_at IS NULL AND opted_out=0 AND human_owner IS NULL", (now(), conv["id"])) != 1:
             return "skipped"
-        data = {"To": f"+{reachable_number(self.s, conv)}", "From": self.s.twilio_from, "Twiml": self.twiml(conv)}
+        data = {"To": f"+{self.number(conv)}", "From": self.s.twilio_from, "Twiml": self.twiml(conv)}
         url = f"https://api.twilio.com/2010-04-01/Accounts/{self.s.twilio_sid}/Calls.json"
+        detail = {"test_number": True} if self.s.voice_test_number else {}
         try:
             r = self.http.post(url, data=data, auth=(self.s.twilio_sid, self.s.twilio_token))
             result = "placed" if r.status_code < 300 else "unknown" if r.status_code >= 500 else "failed"
+            if r.status_code >= 300:
+                detail.update(http_status=r.status_code, provider_code=_error_code(r))
         except (httpx.ConnectError, httpx.ConnectTimeout):
             result = "failed"
         except httpx.HTTPError:
             result = "unknown"
-        self.store.event(conv["id"], conv["awb"], "voice_call", result=result)
+        self.store.event(conv["id"], conv["awb"], "voice_call", result=result, **detail)
         return result
+
+
+def _error_code(r: httpx.Response) -> int | None:
+    """Twilio's numeric error code only: its message text can quote the phone number."""
+    try:
+        return int(r.json()["code"])
+    except (ValueError, KeyError, TypeError):
+        return None
 
 
 def valid_signature(token: str, url: str, params: dict, header: str | None) -> bool:
