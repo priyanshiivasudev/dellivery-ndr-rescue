@@ -1086,7 +1086,7 @@ class Agent:
                     self._u(conv, handoff_due_at=None)
                     continue
                 if self.voice and self.voice.eligible(conv):
-                    if self.tools.clock().astimezone(IST).hour not in CALL_HOURS:
+                    if not self.s.voice_test_number and self.tools.clock().astimezone(IST).hour not in CALL_HOURS:
                         continue  # stays due: called (or handed over) once calling hours start
                     if self.voice.call(conv) == "placed":
                         later = nowd + timedelta(seconds=self.s.handoff_after_reminder_s)

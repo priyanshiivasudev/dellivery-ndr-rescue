@@ -213,6 +213,11 @@ def test_the_test_number_receives_the_call_instead_of_the_customer(tmp_path):
     assert c.app.state.store.get(cid)["phone_enc"] is None
 
 
+def test_calling_hours_do_not_apply_to_your_own_test_number(tmp_path):
+    c, cid, provider = voice_app(tmp_path, hour=23, voice_test_number="9123456789")
+    assert c.app.state.agent.tick(force=True)["calls"] == 1
+
+
 def test_a_refused_call_records_the_provider_code_and_goes_to_the_desk(tmp_path):
     provider = Provider(httpx.Response(400, json={"code": 21219, "message": "+91 is unverified"}))
     c, cid, _ = voice_app(tmp_path, provider=provider)
